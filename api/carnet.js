@@ -146,9 +146,61 @@ async function contactAdmin(sql) {
 }
 class Refus extends Error { constructor(code, message) { super(message); this.code = code; } }
 
+// ---------- DOUBLE AUTHENTIFICATION (30/11/2026 ; décidée par JFD le 27/11 : un code d'application de téléphone pour chaque
+// collaborateur, tenu dans CARNET) ----------
+// Codes à six chiffres changeant toutes les 30 s (norme TOTP, compatible Google Authenticator, Microsoft Authenticator…).
+// Secret chiffré dans la base (même clé que les coordonnées). Un poste reconnu n'est pas redemandé pendant POSTE_JOURS jours ;
+// la réinitialisation du mot de passe ou de la double authentification le fait oublier. Huit codes de secours à usage unique.
+// Tant que la variable CARNET_DOUBLE_EXIGEE ne vaut pas « 1 », l'activation est proposée, pas imposée.
+// Choix de Claude, NON ARBITRÉS par JFD : 30 jours par poste, huit codes de secours, mise en vigueur par la variable,
+// remise à zéro par l'administrateur seul, refus sur les écrans de connexion propres aux outils tant qu'ils ne savent pas
+// demander le code (la personne passe par PLATEFORME ou le lanceur).
+const POSTE_JOURS = 30, POSTE_MS = POSTE_JOURS * 24 * 60 * 60 * 1000;
+const doubleExigee = () => String(process.env.CARNET_DOUBLE_EXIGEE || "") === "1";
+let colonnesDouble = false;
+async function preparerDouble(sql) {
+  if (colonnesDouble) return;
+  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_c TEXT`;
+  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_actif BOOLEAN NOT NULL DEFAULT FALSE`;
+  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_le TIMESTAMPTZ`;
+  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_pas BIGINT NOT NULL DEFAULT 0`;
+  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS secours JSONB NOT NULL DEFAULT '[]'::jsonb`;
+  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS poste_le TIMESTAMPTZ`;
+  colonnesDouble = true;
+}
+const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function base32(buf) { let bits = 0, val = 0, out = ""; for (const b of buf) { val = (val << 8) | b; bits += 8; while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } } if (bits > 0) out += B32[(val << (5 - bits)) & 31]; return out; }
+function deBase32(s) { const t = String(s).toUpperCase().replace(/[^A-Z2-7]/g, ""); let bits = 0, val = 0; const out = []; for (const c of t) { val = (val << 5) | B32.indexOf(c); bits += 5; if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; } } return Buffer.from(out); }
+function codeAuPas(secret, pas) {
+  const m = Buffer.alloc(8); m.writeBigUInt64BE(BigInt(pas));
+  const h = crypto.createHmac("sha1", deBase32(secret)).update(m).digest(), o = h[h.length - 1] & 15;
+  return String(((h.readUInt32BE(o) & 0x7fffffff) % 1000000)).padStart(6, "0");
+}
+// rend le pas accepté (fenêtre de ±1 pas, soit ±30 s), ou 0
+function verifierCode(secret, code, dernierPas) {
+  const c = String(code || "").replace(/\s/g, ""); if (!/^\d{6}$/.test(c)) return 0;
+  const p = Math.floor(Date.now() / 30000);
+  for (const d of [0, -1, 1]) { const q = p + d; if (q > Number(dernierPas || 0) && codeAuPas(secret, q) === c) return q; }
+  return 0;
+}
+const empreinteSecours = (c) => crypto.createHash("sha256").update("secours:" + String(c).toUpperCase().replace(/[^A-Z0-9]/g, "")).digest("base64url");
+function codesSecours() { return Array.from({ length: 8 }, () => { const t = base32(crypto.randomBytes(7)).slice(0, 10); return t.slice(0, 5) + "-" + t.slice(5); }); }
+function signerPoste(id, exp, mdpLe, posteLe) { return crypto.createHmac("sha256", secretSession()).update(`poste:${id}:${exp}:${mdpLe}:${posteLe}`).digest("base64url"); }
+const ms = (d) => (d ? new Date(d).getTime() : 0);
+function creerPoste(k) { const exp = Date.now() + POSTE_MS; return `poste.${k.personne_id}.${exp}.${signerPoste(k.personne_id, exp, ms(k.mdp_le), ms(k.poste_le))}`; }
+function posteValide(jeton, k) {
+  const m = /^poste\.(\d+)\.(\d+)\.([A-Za-z0-9_-]+)$/.exec(String(jeton || ""));
+  if (!m || Number(m[1]) !== Number(k.personne_id) || Number(m[2]) < Date.now()) return false;
+  const att = signerPoste(k.personne_id, Number(m[2]), ms(k.mdp_le), ms(k.poste_le));
+  return att.length === m[3].length && crypto.timingSafeEqual(Buffer.from(att), Buffer.from(m[3]));
+}
+const etatDouble = (k) => ({ actif: !!(k && k.totp_actif), exigee: doubleExigee() });
+
+
 // actions ouvertes aux personnes (sans session d'administrateur)
 const actionsPersonnes = {
   async p_connexion(sql, c) {
+    await preparerDouble(sql);
     const identifiant = texte(c.identifiant, 120).toLowerCase(), mdp = String(c.mdp || "");
     const refus = async () => { await attendre(600); throw new Refus(401, "Identifiant ou mot de passe incorrect."); };
     if (!identifiant || !mdp) return refus();
@@ -168,9 +220,34 @@ const actionsPersonnes = {
     if (!k.actif) return refus();
     if (k.provisoire && k.expire_le && new Date(k.expire_le).getTime() < Date.now())
       throw new Refus(401, "Ce mot de passe provisoire a expiré : demandez-en un nouveau.");
+    // 30/11/2026 — double authentification : poste reconnu, ou code du téléphone, ou code de secours
+    let poste = null;
+    if (k.totp_actif) {
+      if (posteValide(c.poste, k)) poste = null;
+      else if (c.code) {
+        const brut = String(c.code).trim(), secret = dechiffrer(k.totp_c);
+        let ok = false;
+        const pas = secret ? verifierCode(secret, brut, k.totp_pas) : 0;
+        if (pas) { ok = true; await sql`UPDATE carnet_compte SET totp_pas = ${pas} WHERE personne_id = ${k.personne_id}`; }
+        else {
+          const liste = Array.isArray(k.secours) ? k.secours : (typeof k.secours === "string" ? JSON.parse(k.secours) : []);
+          const e = empreinteSecours(brut), reste = liste.filter((x) => x !== e);
+          if (reste.length < liste.length) { ok = true; await sql`UPDATE carnet_compte SET secours = ${JSON.stringify(reste)}::jsonb WHERE personne_id = ${k.personne_id}`;
+            await journaliser(sql, k.personne_id, nomComplet(k), "code de secours utilisé", `${reste.length} restant(s)`, "personne"); }
+        }
+        if (!ok) {
+          const echecs = (k.echecs || 0) + 1;
+          if (echecs >= ESSAIS_MAX) await sql`UPDATE carnet_compte SET echecs = 0, bloque_jusqua = ${new Date(Date.now() + BLOCAGE_MS).toISOString()}::timestamptz WHERE personne_id = ${k.personne_id}`;
+          else await sql`UPDATE carnet_compte SET echecs = ${echecs}::int WHERE personne_id = ${k.personne_id}`;
+          await attendre(600); throw new Refus(401, "Code incorrect.");
+        }
+        poste = creerPoste(k);
+      } else if (c.deux_facteurs === true) return { code_demande: true };
+      else throw new Refus(401, "Votre compte demande le code de votre téléphone : connectez-vous par PLATEFORME ou par le lanceur FIDAL Apps.");
+    }
     await sql`UPDATE carnet_compte SET echecs = 0, bloque_jusqua = NULL, derniere_connexion = NOW() WHERE personne_id = ${k.personne_id}`;
     const j = creerJetonPersonne(k.personne_id, c.lanceur === true && c._origine === ORIGINE_LANCEUR && !k.provisoire);
-    return { jeton: j.jeton, expire: j.expire, provisoire: !!k.provisoire, personne: { prenom: k.prenom, nom: k.nom }, contact: await contactAdmin(sql),
+    return { jeton: j.jeton, expire: j.expire, provisoire: !!k.provisoire, poste, double: etatDouble(k), personne: { prenom: k.prenom, nom: k.nom }, contact: await contactAdmin(sql),
       acces: k.provisoire ? {} : await accesDe(sql, k.personne_id), actes_taxes: k.provisoire ? false : await actesTaxesDe(sql, k.personne_id) };
   },
 
@@ -199,10 +276,40 @@ const actionsPersonnes = {
   async p_moi(sql, c) {
     const j = lireJetonPersonne(c.jeton);
     if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
-    const r = await sql`SELECT c.provisoire, c.mdp_le, p.prenom, p.nom, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
+    await preparerDouble(sql);
+    const r = await sql`SELECT c.provisoire, c.mdp_le, c.totp_actif, p.prenom, p.nom, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
     if (!r.length || !r[0].actif || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
-    return { provisoire: !!r[0].provisoire, personne: { prenom: r[0].prenom, nom: r[0].nom }, contact: await contactAdmin(sql), acces: r[0].provisoire ? {} : await accesDe(sql, j.id),
+    return { provisoire: !!r[0].provisoire, personne: { prenom: r[0].prenom, nom: r[0].nom }, double: etatDouble(r[0]), contact: await contactAdmin(sql), acces: r[0].provisoire ? {} : await accesDe(sql, j.id),
       actes_taxes: r[0].provisoire ? false : await actesTaxesDe(sql, j.id) };
+  },
+
+  // 30/11/2026 — inscription à la double authentification : 1) secret proposé (non actif), 2) validé par un premier code
+  async p_double_init(sql, c) {
+    await preparerDouble(sql);
+    const j = lireJetonPersonne(c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+    const r = await sql`SELECT c.identifiant, c.totp_actif, c.provisoire, c.mdp_le, p.prenom, p.nom FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
+    if (!r.length || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+    if (r[0].provisoire) throw new Refus(400, "Choisissez d'abord votre mot de passe.");
+    if (r[0].totp_actif) throw new Refus(400, "La double authentification est déjà active sur votre compte.");
+    const secret = base32(crypto.randomBytes(20));
+    await sql`UPDATE carnet_compte SET totp_c = ${chiffrer(secret)} WHERE personne_id = ${j.id}`;
+    const libelle = encodeURIComponent("FIDAL Notaires:" + r[0].identifiant);
+    return { secret, uri: `otpauth://totp/${libelle}?secret=${secret}&issuer=${encodeURIComponent("FIDAL Notaires")}&algorithm=SHA1&digits=6&period=30` };
+  },
+  async p_double_valider(sql, c) {
+    await preparerDouble(sql);
+    const j = lireJetonPersonne(c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+    const r = await sql`SELECT c.*, p.prenom, p.nom FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
+    if (!r.length || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+    const k = r[0]; if (k.totp_actif) throw new Refus(400, "La double authentification est déjà active sur votre compte.");
+    const secret = dechiffrer(k.totp_c); if (!secret) throw new Refus(400, "Recommencez l'inscription.");
+    const pas = verifierCode(secret, c.code, 0);
+    if (!pas) { await attendre(500); throw new Refus(400, "Code incorrect : vérifiez l'heure du téléphone, puis saisissez le code affiché."); }
+    const secours = codesSecours();
+    const k2 = (await sql`UPDATE carnet_compte SET totp_actif = TRUE, totp_le = NOW(), totp_pas = ${pas}, secours = ${JSON.stringify(secours.map(empreinteSecours))}::jsonb, poste_le = NOW()
+              WHERE personne_id = ${j.id} RETURNING personne_id, mdp_le, poste_le`)[0];
+    await journaliser(sql, j.id, nomComplet(k), "double authentification activée", null, "personne");
+    return { ok: true, secours, poste: creerPoste(k2), double: { actif: true, exigee: doubleExigee() } };
   },
 
   // « mot de passe oublié » : la demande est notée, JFD réinitialise depuis le tableau des accès (même réponse que l'identifiant existe ou non)
@@ -417,14 +524,14 @@ const actions = {
       sql`SELECT id, nom, tous, outils FROM carnet_profil ORDER BY ordre, nom`,
       sql`SELECT id, nom, prenom, civilite, categorie, fonction_c, courriel_c, version_payante, (to_jsonb(carnet_personne)->>'actes_taxes') AS actes_taxes FROM carnet_personne WHERE actif ORDER BY nom, prenom`,
       sql`SELECT personne_id, profil FROM carnet_profil_personne`,
-      sql`SELECT personne_id, identifiant, provisoire, expire_le, derniere_connexion, demande_le, bloque_jusqua FROM carnet_compte`,
+      sql`SELECT personne_id, identifiant, provisoire, expire_le, derniere_connexion, demande_le, bloque_jusqua, (to_jsonb(carnet_compte)->>'totp_actif') AS double_actif, (to_jsonb(carnet_compte)->>'totp_le') AS double_le FROM carnet_compte`,
     ]);
     return {
       outils,
       profils: profils.map((x) => ({ id: x.id, nom: x.nom, tous: !!x.tous, outils: typeof x.outils === "string" ? JSON.parse(x.outils) : (x.outils || []) })),
       personnes: pers.map((p) => ({ id: p.id, nom: p.nom, prenom: p.prenom, civilite: p.civilite || "", categorie: p.categorie, fonction: dechiffrer(p.fonction_c),
         courriel: dechiffrer(p.courriel_c), payante: !!p.version_payante, actes: p.actes_taxes === "true" })),
-      liens, comptes,
+      liens, comptes: comptes.map((x) => Object.assign({}, x, { double_actif: x.double_actif === "true" })), double_exigee: doubleExigee(),
     };
   },
 
@@ -485,6 +592,17 @@ const actions = {
     }
     await journaliser(sql, pid, nomComplet(p[0]), existant.length ? "mot de passe réinitialisé" : "ouverture du compte", null);
     return { ok: true, nouveau: !existant.length, identifiant, mdp, expire_le: expire, courriel: dechiffrer(p[0].courriel_c), prenom: p[0].prenom, nom: p[0].nom, civilite: p[0].civilite || "" };
+  },
+  // 30/11/2026 — remise à zéro de la double authentification (téléphone perdu ou changé) : la personne se réinscrira ;
+  // ses postes reconnus sont oubliés
+  async double_raz(sql, c) {
+    await preparerDouble(sql);
+    const pid = parseInt(c.personne_id, 10);
+    const r = await sql`UPDATE carnet_compte SET totp_c = NULL, totp_actif = FALSE, totp_le = NULL, totp_pas = 0, secours = '[]'::jsonb, poste_le = NOW() WHERE personne_id = ${pid} RETURNING identifiant`;
+    if (!r.length) throw new Error("Pas de compte pour cette personne.");
+    const p = await sql`SELECT prenom, nom FROM carnet_personne WHERE id = ${pid}`;
+    await journaliser(sql, pid, p.length ? nomComplet(p[0]) : r[0].identifiant, "double authentification remise à zéro", null);
+    return { ok: true };
   },
   // fermeture du compte : la personne ne peut plus se connecter ; ses profils restent notés dans le tableau
   async compte_fermer(sql, c) {
