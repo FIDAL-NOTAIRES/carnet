@@ -917,8 +917,9 @@ function fenetreCompte(p, resultat) {
       '<tr><th>Mot de passe</th><td>' + (c.provisoire ? 'provisoire, valable jusqu’au ' + dateFr(c.expire_le) + (new Date(c.expire_le) < new Date() ? ' <span class="manque">(expiré)</span>' : '') : 'personnel') + '</td></tr>' +
       '<tr><th>Dernière connexion</th><td>' + dateFr(c.derniere_connexion) + '</td></tr>' +
       (c.demande_le ? '<tr><th>Mot de passe oublié</th><td><span class="vide">demande du ' + dateFr(c.demande_le) + '</span></td></tr>' : '') +
-      (c.bloque_jusqua && new Date(c.bloque_jusqua) > new Date() ? '<tr><th>Blocage</th><td>trop d’essais, bloqué jusqu’à ' + dateFr(c.bloque_jusqua) + '</td></tr>' : '') + '</tbody></table>' +
-      '<div class="actions" style="justify-content:flex-start"><button class="btn" type="button" id="bOuvrir">Réinitialiser le mot de passe</button><button class="btn danger" type="button" id="bFermerCompte">Fermer le compte</button></div>';
+      (c.bloque_jusqua && new Date(c.bloque_jusqua) > new Date() ? '<tr><th>Blocage</th><td>trop d’essais, bloqué jusqu’à ' + dateFr(c.bloque_jusqua) + '</td></tr>' : '') +
+      '<tr><th>Double authentification</th><td>' + (c.double_actif ? 'activée le ' + dateFr(c.double_le) : (ACCES.double_exigee ? '<span class="manque">à activer à la prochaine connexion</span>' : 'non activée')) + '</td></tr>' + '</tbody></table>' +
+      '<div class="actions" style="justify-content:flex-start"><button class="btn" type="button" id="bOuvrir">Réinitialiser le mot de passe</button>' + (c.double_actif ? '<button class="btn second" type="button" id="bDoubleRaz">Remettre à zéro la double authentification</button>' : '') + '<button class="btn danger" type="button" id="bFermerCompte">Fermer le compte</button></div>';
   }
   t += '<h3 style="margin:22px 0 6px;font-size:17px">Accès</h3><p class="info" style="margin:0 0 6px">' + (estAdmin(p) ? 'Admin général : tous les outils, version payante et actes et taxes compris' :
     'Profils allumés : ' + (allumes.length ? allumes.map(function (pr) { return h(pr.nom); }).join(', ') : 'aucun') + (p.payante ? ' ; version payante ouverte' : '') + (p.actes ? ' ; actes et taxes ouvert' : '')) + '. Les profils se règlent dans le tableau.</p>' +
@@ -941,6 +942,13 @@ function fenetreCompte(p, resultat) {
   };
   var bb = document.getElementById('bBrouillon');
   if (bb) bb.onclick = function () { brouillonCompte(resultat); };
+  // 30/11/2026 — téléphone perdu ou changé : la personne se réinscrira à sa prochaine connexion
+  var bd = document.getElementById('bDoubleRaz');
+  if (bd) bd.onclick = function () {
+    if (!confirm('Remettre à zéro la double authentification de ' + p.prenom + ' ' + p.nom + ' ? Ses postes reconnus seront oubliés et elle devra réinscrire son téléphone.')) return;
+    bd.disabled = true;
+    api('double_raz', { personne_id: p.id }).then(function () { return recharger(function () { fenetreCompte(personneAcces(p.id)); }); }).catch(function (err) { bd.disabled = false; erreur(err); });
+  };
 }
 
 /* brouillon .eml marqué « non envoyé » : Outlook l'ouvre comme un message prêt à partir (même mécanisme qu'ARGOSAdmin et FUSION) */
