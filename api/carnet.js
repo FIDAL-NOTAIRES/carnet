@@ -56,22 +56,29 @@ function lireCorps(req) {
 // ---------- comptes des personnes (lot 3, 16/11/2026) ----------
 const DUREE_PERSONNE_MS = 10 * 60 * 60 * 1000;          // durée d'une connexion de personne (à confirmer par JFD)
 const DUREE_PROVISOIRE_MS = 7 * 24 * 60 * 60 * 1000;    // validité d'un mot de passe provisoire
+// 30/11/2026 — LANCEUR FIDAL Apps (téléphone) : connexion de SEPT JOURS (arbitrage de JFD du 19/11), accordée seulement quand
+// la demande vient du lanceur ; coupure à tout moment par réinitialisation du mot de passe dans CARNET (le jeton émis avant
+// la date du mot de passe est refusé). Même forme de jeton que la connexion de dix heures (les outils ne la distinguent pas) ;
+// seule la signature diffère, ce qui permet de retrouver la date d'émission.
+const DUREE_LANCEUR_MS = 7 * 24 * 60 * 60 * 1000;
+const ORIGINE_LANCEUR = "https://fidal-apps.vercel.app";
 const MDP_LONGUEUR_MIN = 10;
 const ESSAIS_MAX = 5, BLOCAGE_MS = 15 * 60 * 1000;
-const ORIGINES_PERSONNES = ["https://phare-ashy.vercel.app"]
+const ORIGINES_PERSONNES = ["https://phare-ashy.vercel.app", ORIGINE_LANCEUR]
   .concat(String(process.env.CARNET_ORIGINES || "").split(",").map((x) => x.trim().replace(/\/+$/, "")).filter(Boolean));
 // le jeton d'une personne n'a pas la forme de celui de l'administrateur et n'est pas signé sur la même donnée :
 // il ne peut jamais ouvrir l'écran d'administration
-function signerPersonne(id, exp) { return crypto.createHmac("sha256", secretSession()).update(`personne:${id}:${exp}`).digest("base64url"); }
-function creerJetonPersonne(id) { const exp = Date.now() + DUREE_PERSONNE_MS; return { jeton: `p.${id}.${exp}.${signerPersonne(id, exp)}`, expire: exp }; }
+function signerPersonne(id, exp, long) { return crypto.createHmac("sha256", secretSession()).update(`${long ? "personne-lanceur" : "personne"}:${id}:${exp}`).digest("base64url"); }
+function creerJetonPersonne(id, long) { const exp = Date.now() + (long ? DUREE_LANCEUR_MS : DUREE_PERSONNE_MS); return { jeton: `p.${id}.${exp}.${signerPersonne(id, exp, long)}`, expire: exp, long: !!long }; }
 function lireJetonPersonne(j) {
   const m = /^p\.(\d+)\.(\d+)\.([A-Za-z0-9_-]+)$/.exec(String(j || ""));
   if (!m) return null;
   const id = Number(m[1]), exp = Number(m[2]);
   if (!Number.isFinite(exp) || exp < Date.now()) return null;
-  const att = signerPersonne(id, exp);
-  if (att.length !== m[3].length || !crypto.timingSafeEqual(Buffer.from(att), Buffer.from(m[3]))) return null;
-  return { id, emis: exp - DUREE_PERSONNE_MS };
+  const egal = (att) => att.length === m[3].length && crypto.timingSafeEqual(Buffer.from(att), Buffer.from(m[3]));
+  if (egal(signerPersonne(id, exp, false))) return { id, emis: exp - DUREE_PERSONNE_MS, long: false };
+  if (egal(signerPersonne(id, exp, true))) return { id, emis: exp - DUREE_LANCEUR_MS, long: true };
+  return null;
 }
 function hacherMdp(mdp, sel) { return crypto.scryptSync(String(mdp), String(sel), 32).toString("base64url"); }
 function mdpEgal(mdp, sel, empreinte) {
@@ -162,7 +169,7 @@ const actionsPersonnes = {
     if (k.provisoire && k.expire_le && new Date(k.expire_le).getTime() < Date.now())
       throw new Refus(401, "Ce mot de passe provisoire a expiré : demandez-en un nouveau.");
     await sql`UPDATE carnet_compte SET echecs = 0, bloque_jusqua = NULL, derniere_connexion = NOW() WHERE personne_id = ${k.personne_id}`;
-    const j = creerJetonPersonne(k.personne_id);
+    const j = creerJetonPersonne(k.personne_id, c.lanceur === true && c._origine === ORIGINE_LANCEUR && !k.provisoire);
     return { jeton: j.jeton, expire: j.expire, provisoire: !!k.provisoire, personne: { prenom: k.prenom, nom: k.nom }, contact: await contactAdmin(sql),
       acces: k.provisoire ? {} : await accesDe(sql, k.personne_id), actes_taxes: k.provisoire ? false : await actesTaxesDe(sql, k.personne_id) };
   },
@@ -184,7 +191,7 @@ const actionsPersonnes = {
               mdp_le = NOW(), demande_le = NULL, echecs = 0, bloque_jusqua = NULL WHERE personne_id = ${j.id}`;
     const p = await sql`SELECT prenom, nom FROM carnet_personne WHERE id = ${j.id}`;
     await journaliser(sql, j.id, nomComplet(p[0]), "mot de passe personnalisé", null, "personne");
-    const n = creerJetonPersonne(j.id);
+    const n = creerJetonPersonne(j.id, j.long || (c.lanceur === true && c._origine === ORIGINE_LANCEUR));
     return { ok: true, jeton: n.jeton, expire: n.expire, provisoire: false, contact: await contactAdmin(sql), acces: await accesDe(sql, j.id), actes_taxes: await actesTaxesDe(sql, j.id) };
   },
 
@@ -551,7 +558,7 @@ module.exports = async (req, res) => {
   if (!cleOk) return fin(500, { erreur: "CARNET_CLE_CHIFFREMENT invalide : il faut 32 octets en base64." });
 
   if (actionsPersonnes[action]) {
-    try { return fin(200, await actionsPersonnes[action](neon(process.env.DATABASE_URL), corps)); }
+    try { return fin(200, await actionsPersonnes[action](neon(process.env.DATABASE_URL), Object.assign({}, corps, { _origine: origine }))); }
     catch (e) {
       if (e instanceof Refus) return fin(e.code, { erreur: e.message });
       console.error("[carnet]", action, e);
