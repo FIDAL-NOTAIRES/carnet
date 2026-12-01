@@ -158,15 +158,25 @@ class Refus extends Error { constructor(code, message) { super(message); this.co
 const POSTE_JOURS = 30, POSTE_MS = POSTE_JOURS * 24 * 60 * 60 * 1000;
 const doubleExigee = () => String(process.env.CARNET_DOUBLE_EXIGEE || "") === "1";
 let colonnesDouble = false;
+// 01/12/2026 : le rôle de connexion de CARNET n'est pas propriétaire de carnet_compte, donc ALTER TABLE est refusé
+// (« must be owner », même avec IF NOT EXISTS). On regarde d'abord si les colonnes existent ; on ne tente l'ajout
+// que s'il en manque, et un refus ne bloque plus jamais la connexion (les colonnes s'ajoutent par le script SQL dans Neon).
+const COLONNES_DOUBLE = ["totp_c", "totp_actif", "totp_le", "totp_pas", "secours", "poste_le"];
 async function preparerDouble(sql) {
   if (colonnesDouble) return;
-  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_c TEXT`;
-  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_actif BOOLEAN NOT NULL DEFAULT FALSE`;
-  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_le TIMESTAMPTZ`;
-  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_pas BIGINT NOT NULL DEFAULT 0`;
-  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS secours JSONB NOT NULL DEFAULT '[]'::jsonb`;
-  await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS poste_le TIMESTAMPTZ`;
-  colonnesDouble = true;
+  try {
+    const r = await sql`SELECT column_name FROM information_schema.columns WHERE table_name = 'carnet_compte' AND column_name = ANY(${COLONNES_DOUBLE})`;
+    if (r.length >= COLONNES_DOUBLE.length) { colonnesDouble = true; return; }
+    await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_c TEXT`;
+    await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_actif BOOLEAN NOT NULL DEFAULT FALSE`;
+    await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_le TIMESTAMPTZ`;
+    await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS totp_pas BIGINT NOT NULL DEFAULT 0`;
+    await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS secours JSONB NOT NULL DEFAULT '[]'::jsonb`;
+    await sql`ALTER TABLE carnet_compte ADD COLUMN IF NOT EXISTS poste_le TIMESTAMPTZ`;
+    colonnesDouble = true;
+  } catch (e) {
+    console.error("[carnet] colonnes de la double authentification absentes : jouer carnet_lot6_double.sql dans Neon", e && e.message);
+  }
 }
 const B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 function base32(buf) { let bits = 0, val = 0, out = ""; for (const b of buf) { val = (val << 8) | b; bits += 8; while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } } if (bits > 0) out += B32[(val << (5 - bits)) & 31]; return out; }
