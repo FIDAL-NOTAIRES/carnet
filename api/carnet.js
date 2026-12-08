@@ -149,7 +149,113 @@ async function contactAdmin(sql) {
     return r.length ? dechiffrer(r[0].courriel_c) : "";
   } catch { return ""; }
 }
-class Refus extends Error { constructor(code, message) { super(message); this.code = code; } }
+class Refus extends Error { constructor(code, message, extra) { super(message); this.code = code; this.extra = extra || null; } }
+
+/* ==================================================================
+   08/12/2026 — PLAGE D'ACCÈS ET ACCÈS D'URGENCE (arbitrages vocaux de JFD du 08/12/2026)
+   - Les personnes n'accèdent aux outils que de 8 h à 19 h, heure de Paris, les jours ouvrés (lundi à vendredi, hors jours
+     fériés) ; la connexion se refait chaque jour (une connexion d'un jour antérieur ne vaut plus) — au lieu des sept jours
+     d'avant. Motif de JFD : le gain de temps est tel qu'il n'y a pas de sens à travailler de nuit dessus, et la plage limite
+     l'usage personnel.
+   - Hors plage, l'écran de fermeture : « La soirée est à vous. Rendez-vous demain dès 8 heures. » ; le vendredi soir et le
+     week-end : « Le week-end est à vous. Rendez-vous lundi dès 8 heures. » ; un message propre à chaque jour férié ; le
+     rendez-vous est toujours donné au PREMIER JOUR OUVRÉ (week-ends et fériés sautés).
+   - Bouton « Demander un accès d'urgence » : la PREMIÈRE demande de la semaine ouvre UNE HEURE d'office ; les suivantes
+     sont validées par JFD. Les week-ends et jours fériés : pas d'heure d'office, accès sur l'accord de JFD seulement.
+   - CHOIX DE CLAUDE, à confirmer par JFD : l'administrateur général (profil « Admin général ») n'est pas soumis à la plage ;
+     un accès accordé par JFD vaut une heure à compter de son accord ; avant 8 h un jour ouvré, l'écran dit « L'étude ouvre
+     à 8 heures ».
+   Jours fériés : liste de l'article L3133-1 du code du travail (1er janvier, lundi de Pâques, 1er mai, 8 mai, Ascension,
+   lundi de Pentecôte, 14 juillet, 15 août, 1er novembre, 11 novembre, 25 décembre).
+   Table carnet_urgence : script carnet_lot8_urgence.sql à jouer dans Neon (CARNET ne crée pas ses tables).
+   ================================================================== */
+const PLAGE = { debut: 8, fin: 19 };
+const HEURE_MS = 3600 * 1000;
+function paris(d) {
+  const o = {}; new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false, weekday: "short" })
+    .formatToParts(d || new Date()).forEach((x) => { o[x.type] = x.value; });
+  return { a: +o.year, m: +o.month, j: +o.day, h: +o.hour % 24, mn: +o.minute };
+}
+function paques(a) {   // dimanche de Pâques (algorithme de Meeus)
+  const b = a % 19, c = Math.floor(a / 100), d = a % 100, e = Math.floor(c / 4), f = c % 4, g = Math.floor((c + 8) / 25), h = Math.floor((c - g + 1) / 3);
+  const i = (19 * b + c - e - h + 15) % 30, k = Math.floor(d / 4), l = d % 4, mm = (32 + 2 * f + 2 * k - i - l) % 7, n = Math.floor((b + 11 * i + 22 * mm) / 451);
+  const mois = Math.floor((i + mm - 7 * n + 114) / 31), jour = ((i + mm - 7 * n + 114) % 31) + 1;
+  return Date.UTC(a, mois - 1, jour);
+}
+const cleJour = (a, m, j) => a + "-" + m + "-" + j;
+function feries(a) {
+  const P = paques(a), plus = (n) => { const d = new Date(P + n * 864e5); return cleJour(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()); };
+  return { [cleJour(a, 1, 1)]: "Bonne année !", [plus(1)]: "Joyeuses Pâques !", [cleJour(a, 5, 1)]: "Bon 1er mai !", [cleJour(a, 5, 8)]: "8 mai : jour de mémoire.",
+    [plus(39)]: "Bonne fête de l'Ascension !", [plus(50)]: "Bon lundi de Pentecôte !", [cleJour(a, 7, 14)]: "Bon 14 juillet !", [cleJour(a, 8, 15)]: "Bon 15 août !",
+    [cleJour(a, 11, 1)]: "Bonne Toussaint.", [cleJour(a, 11, 11)]: "11 novembre : jour de mémoire.", [cleJour(a, 12, 25)]: "Joyeux Noël !" };
+}
+// jour civil (a, m, j) : jour de la semaine (0 = dimanche), férié, ouvré
+function jourCivil(a, m, j) {
+  const js = new Date(Date.UTC(a, m - 1, j)).getUTCDay(), ferie = feries(a)[cleJour(a, m, j)] || null;
+  return { js, ferie, ouvre: js >= 1 && js <= 5 && !ferie };
+}
+const JOURS = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"];
+const MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
+// le premier jour ouvré après le jour civil donné, et son libellé (« demain », « lundi », « mardi 2 janvier »)
+function prochainOuvre(a, m, j) {
+  const t0 = Date.UTC(a, m - 1, j);
+  for (let n = 1; n <= 15; n++) {
+    const d = new Date(t0 + n * 864e5), c = jourCivil(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
+    if (c.ouvre) return { n, libelle: n === 1 ? "demain" : n <= 6 ? JOURS[c.js] : JOURS[c.js] + " " + (d.getUTCDate() === 1 ? "1er" : d.getUTCDate()) + " " + MOIS[d.getUTCMonth()] };
+  }
+  return { n: 0, libelle: "au prochain jour ouvré" };
+}
+// état de la plage à l'instant donné : { ouvert, ouvre (jour ouvré), debutJour (heure d'ouverture du jour, en ms), ferme: écran }
+function plage(maintenant) {
+  const t = maintenant || Date.now(), p = paris(new Date(t)), c = jourCivil(p.a, p.m, p.j);
+  const minutes = p.h * 60 + p.mn, debutJour = t - (minutes - PLAGE.debut * 60) * 60000 - (t % 60000);
+  const ouvert = c.ouvre && p.h >= PLAGE.debut && p.h < PLAGE.fin;
+  if (ouvert) return { ouvert: true, ouvre: true, debutJour };
+  const suivant = prochainOuvre(p.a, p.m, p.j), rdv = "Rendez-vous " + suivant.libelle + " dès 8 heures.";
+  let titre, texte;
+  if (c.ouvre && p.h < PLAGE.debut) { titre = "L'étude ouvre à 8 heures."; texte = "Rendez-vous ce matin dès 8 heures."; }
+  else if (c.ferie) { titre = c.ferie; texte = "L'étude est fermée aujourd'hui. " + rdv; }
+  else if (c.js === 0 || c.js === 6 || (c.js === 5 && suivant.n >= 3)) { titre = "Le week-end est à vous."; texte = rdv; }
+  else { titre = "La soirée est à vous."; texte = rdv; }
+  return { ouvert: false, ouvre: c.ouvre, debutJour, ferme: { titre, texte, urgence: true } };
+}
+// lundi de la semaine en cours (heure de Paris), pour compter la « première demande de la semaine »
+function lundiSemaine(maintenant) {
+  const p = paris(new Date(maintenant || Date.now())), js = new Date(Date.UTC(p.a, p.m - 1, p.j)).getUTCDay();
+  return (maintenant || Date.now()) - (((js + 6) % 7) * 24 * 60 + p.h * 60 + p.mn) * 60000;
+}
+const estAdminGeneral = (sql, personneId) => adminGeneralDe(sql, personneId);   // profil « Admin général » (tous)
+// accès d'urgence en cours (accordé d'office ou par JFD) ; table absente : aucun
+async function urgenceEnCours(sql, personneId) {
+  try { const r = await sql`SELECT fin FROM carnet_urgence WHERE personne_id = ${personneId} AND statut IN ('auto', 'accordee') AND debut <= NOW() AND fin > NOW() ORDER BY fin DESC LIMIT 1`;
+    return r.length ? new Date(r[0].fin).getTime() : 0; }
+  catch { return 0; }
+}
+const refusFerme = (pl, extra) => new Refus(423, pl.ferme.titre + " " + pl.ferme.texte, Object.assign({ ferme: pl.ferme }, extra || {}));
+// demande d'accès d'urgence, faite à l'écran de fermeture (mot de passe déjà vérifié)
+async function demanderUrgence(sql, k, pl, motif) {
+  try {
+    if (pl.ouvre) {   // jour ouvré, hors heures : la première demande de la semaine ouvre une heure d'office
+      const deja = await sql`SELECT 1 FROM carnet_urgence WHERE personne_id = ${k.personne_id} AND statut = 'auto' AND demande_le >= ${new Date(lundiSemaine()).toISOString()}::timestamptz LIMIT 1`;
+      if (!deja.length) {
+        const fin = new Date(Date.now() + HEURE_MS).toISOString();
+        await sql`INSERT INTO carnet_urgence (personne_id, statut, motif, debut, fin) VALUES (${k.personne_id}, 'auto', ${motif}, NOW(), ${fin}::timestamptz)`;
+        await journaliser(sql, k.personne_id, nomComplet(k), "accès d'urgence ouvert d'office (une heure)", motif || null, "personne");
+        return { accorde: true };
+      }
+    }
+    const enAttente = await sql`SELECT 1 FROM carnet_urgence WHERE personne_id = ${k.personne_id} AND statut = 'attente' AND demande_le > NOW() - INTERVAL '12 hours' LIMIT 1`;
+    if (!enAttente.length) {
+      await sql`INSERT INTO carnet_urgence (personne_id, statut, motif) VALUES (${k.personne_id}, 'attente', ${motif})`;
+      await journaliser(sql, k.personne_id, nomComplet(k), "accès d'urgence demandé (accord de l'administrateur)", motif || null, "personne");
+    }
+    return { accorde: false, attente: true, message: (pl.ouvre ? "Votre heure d'urgence de la semaine a déjà servi : " : "Le week-end et les jours fériés, ")
+      + "la demande est transmise à Jean-François Dumetz. Dès son accord, vous pourrez vous connecter pendant une heure." };
+  } catch (e) {
+    if (/carnet_urgence/.test(String(e && e.message))) return { accorde: false, indisponible: true, message: "L'accès d'urgence n'est pas encore en service : prévenez Jean-François Dumetz." };
+    throw e;
+  }
+}
 
 // ---------- DOUBLE AUTHENTIFICATION (30/11/2026 ; décidée par JFD le 27/11 : un code d'application de téléphone pour chaque
 // collaborateur, tenu dans CARNET) ----------
@@ -260,6 +366,14 @@ const actionsPersonnes = {
       } else if (c.deux_facteurs === true) return { code_demande: true };
       else throw new Refus(401, "Votre compte demande le code de votre téléphone : connectez-vous par PLATEFORME ou par le lanceur FIDAL Apps.");
     }
+    // 08/12/2026 : plage d'accès de 8 h à 19 h, jours ouvrés (le mot de passe et le code sont vérifiés avant d'en rien dire)
+    const pl = plage();
+    if (!pl.ouvert && !(await estAdminGeneral(sql, k.personne_id)) && !(await urgenceEnCours(sql, k.personne_id))) {
+      // le poste reconnu (code du téléphone déjà consommé) est rendu avec l'écran de fermeture : la demande d'urgence le renverra
+      if (c.urgence !== true) throw refusFerme(pl, poste ? { poste } : null);
+      const u = await demanderUrgence(sql, k, pl, texte(c.motif, 300));
+      if (!u.accorde) throw refusFerme(pl, Object.assign({ urgence: u }, poste ? { poste } : {}));
+    }
     await sql`UPDATE carnet_compte SET echecs = 0, bloque_jusqua = NULL, derniere_connexion = NOW() WHERE personne_id = ${k.personne_id}`;
     const j = creerJetonPersonne(k.personne_id, c.lanceur === true && c._origine === ORIGINE_LANCEUR && !k.provisoire);
     return { jeton: j.jeton, expire: j.expire, provisoire: !!k.provisoire, poste, double: etatDouble(k), personne: { prenom: k.prenom, nom: k.nom }, contact: await contactAdmin(sql),
@@ -294,11 +408,39 @@ const actionsPersonnes = {
     await preparerDouble(sql);
     const r = await sql`SELECT c.provisoire, c.mdp_le, c.totp_actif, p.prenom, p.nom, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
     if (!r.length || !r[0].actif || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
-    return { provisoire: !!r[0].provisoire, personne: { prenom: r[0].prenom, nom: r[0].nom }, double: etatDouble(r[0]), contact: await contactAdmin(sql), acces: r[0].provisoire ? {} : await accesDe(sql, j.id),
+    // 08/12/2026 : hors plage, plus d'accès (sauf administrateur général ou accès d'urgence en cours) ; dans la plage, une
+    // connexion d'un jour antérieur ne vaut plus : on se connecte chaque matin
+    const admin = await estAdminGeneral(sql, j.id);
+    if (!admin) {
+      const pl = plage(), urgence = await urgenceEnCours(sql, j.id);
+      if (!pl.ouvert && !urgence) throw refusFerme(pl);
+      if (pl.ouvert && !urgence && j.emis < pl.debutJour - 30 * 60000) throw new Refus(401, "Bonjour ! La connexion se refait chaque matin : reconnectez-vous.");
+    }
+    let urgences;
+    if (admin) { try { urgences = (await sql`SELECT u.id, u.motif, u.demande_le, p.prenom, p.nom FROM carnet_urgence u JOIN carnet_personne p ON p.id = u.personne_id
+        WHERE u.statut = 'attente' AND u.demande_le > NOW() - INTERVAL '12 hours' ORDER BY u.demande_le`).map((x) => ({ id: Number(x.id), personne: [x.prenom, x.nom].filter(Boolean).join(" "), motif: x.motif || "", le: new Date(x.demande_le).toISOString() })); }
+      catch { urgences = undefined; } }
+    return { provisoire: !!r[0].provisoire, personne: { prenom: r[0].prenom, nom: r[0].nom }, double: etatDouble(r[0]), contact: await contactAdmin(sql), acces: r[0].provisoire ? {} : await accesDe(sql, j.id), urgences,
       actes_taxes: r[0].provisoire ? false : await actesTaxesDe(sql, j.id),
       // 08/12/2026 (arbitrage de JFD du 04/12, COMMENTE) : les outils reconnaissent l'administrateur général par sa connexion,
       // et non plus par un mot de passe à part
       admin_general: r[0].provisoire ? false : await adminGeneralDe(sql, j.id) };
+  },
+
+  // 08/12/2026 — l'administrateur général accorde ou refuse un accès d'urgence (une heure à compter de son accord)
+  async p_urgence_decider(sql, c) {
+    const j = lireJetonPersonne(c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+    if (!(await estAdminGeneral(sql, j.id))) throw new Refus(403, "Réservé à l'administrateur général.");
+    const id = Math.floor(Number(c.id) || 0), oui = c.decision === "accorder";
+    if (!id || !["accorder", "refuser"].includes(c.decision)) throw new Refus(400, "Décision illisible.");
+    const qui = await sql`SELECT prenom, nom FROM carnet_personne WHERE id = ${j.id}`, nomAdmin = nomComplet(qui[0] || {});
+    const r = oui
+      ? await sql`UPDATE carnet_urgence SET statut = 'accordee', debut = NOW(), fin = NOW() + INTERVAL '1 hour', decide_par = ${nomAdmin}, decide_le = NOW() WHERE id = ${id} AND statut = 'attente' RETURNING personne_id`
+      : await sql`UPDATE carnet_urgence SET statut = 'refusee', decide_par = ${nomAdmin}, decide_le = NOW() WHERE id = ${id} AND statut = 'attente' RETURNING personne_id`;
+    if (!r.length) throw new Refus(404, "Demande introuvable ou déjà tranchée.");
+    const p = await sql`SELECT prenom, nom FROM carnet_personne WHERE id = ${r[0].personne_id}`;
+    await journaliser(sql, r[0].personne_id, nomComplet(p[0] || {}), oui ? "accès d'urgence accordé (une heure)" : "accès d'urgence refusé", "par " + nomAdmin, "personne");
+    return { ok: true, decision: c.decision };
   },
 
   // 30/11/2026 — inscription à la double authentification : 1) secret proposé (non actif), 2) validé par un premier code
@@ -696,7 +838,7 @@ module.exports = async (req, res) => {
   if (actionsPersonnes[action]) {
     try { return fin(200, await actionsPersonnes[action](neon(process.env.DATABASE_URL), Object.assign({}, corps, { _origine: origine }))); }
     catch (e) {
-      if (e instanceof Refus) return fin(e.code, { erreur: e.message });
+      if (e instanceof Refus) return fin(e.code, Object.assign({ erreur: e.message }, e.extra || {}));
       console.error("[carnet]", action, e);
       return fin(500, { erreur: "Erreur serveur" });
     }
