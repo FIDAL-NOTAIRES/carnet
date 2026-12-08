@@ -127,6 +127,11 @@ async function actesTaxesDe(sql, personneId) {
     sql`SELECT (to_jsonb(carnet_personne)->>'actes_taxes') AS actes_taxes FROM carnet_personne WHERE id = ${personneId}`]);
   return adm.length > 0 || !!(pers.length && pers[0].actes_taxes === "true");
 }
+// 08/12/2026 : administrateur général = profil « tous » (Admin général) allumé
+async function adminGeneralDe(sql, personneId) {
+  try { return (await sql`SELECT 1 FROM carnet_profil_personne pp JOIN carnet_profil p ON p.id = pp.profil WHERE pp.personne_id = ${personneId} AND p.tous LIMIT 1`).length > 0; }
+  catch { return false; }
+}
 // profils allumés d'office à la création d'une fiche (19/11/2026) : associé = les cinq profils métiers et Premium ; les autres : aucun
 const PROFILS_ASSOCIE = ["immobilier", "famille", "affaires", "international", "premium"];
 async function profilsParDefaut(sql, personneId, categorie) {
@@ -290,7 +295,10 @@ const actionsPersonnes = {
     const r = await sql`SELECT c.provisoire, c.mdp_le, c.totp_actif, p.prenom, p.nom, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
     if (!r.length || !r[0].actif || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     return { provisoire: !!r[0].provisoire, personne: { prenom: r[0].prenom, nom: r[0].nom }, double: etatDouble(r[0]), contact: await contactAdmin(sql), acces: r[0].provisoire ? {} : await accesDe(sql, j.id),
-      actes_taxes: r[0].provisoire ? false : await actesTaxesDe(sql, j.id) };
+      actes_taxes: r[0].provisoire ? false : await actesTaxesDe(sql, j.id),
+      // 08/12/2026 (arbitrage de JFD du 04/12, COMMENTE) : les outils reconnaissent l'administrateur général par sa connexion,
+      // et non plus par un mot de passe à part
+      admin_general: r[0].provisoire ? false : await adminGeneralDe(sql, j.id) };
   },
 
   // 30/11/2026 — inscription à la double authentification : 1) secret proposé (non actif), 2) validé par un premier code
