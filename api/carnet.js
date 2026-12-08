@@ -168,6 +168,14 @@ class Refus extends Error { constructor(code, message, extra) { super(message); 
    Jours fériés : liste de l'article L3133-1 du code du travail (1er janvier, lundi de Pâques, 1er mai, 8 mai, Ascension,
    lundi de Pentecôte, 14 juillet, 15 août, 1er novembre, 11 novembre, 25 décembre).
    Table carnet_urgence : script carnet_lot8_urgence.sql à jouer dans Neon (CARNET ne crée pas ses tables).
+   LOT 10 (08/12/2026 soir ; arbitrages vocaux de JFD du 08/12, vers 20 h) :
+   - la plage NE S'APPLIQUE PAS à l'administrateur général, NI aux NOTAIRES ASSOCIÉS (catégorie « associé »), NI aux NOTAIRES
+     SALARIÉS (fonction qui commence par « Notaire », hors « Notaire stagiaire ») ;
+   - un accès d'urgence ACCORDÉ PAR JFD vaut POUR LA JOURNÉE, jusqu'à MINUIT (heure de Paris) ; l'heure d'office reste une heure ;
+   - même bouton et mêmes règles dès qu'on est hors plage (avant 8 h comme après 19 h) : déjà le cas, confirmé ;
+   - p_moi et p_connexion disent à l'outil QUAND l'accès de la personne prendra fin (« plage.fin ») : les outils préviennent
+     15, 10 et 5 minutes avant, puis montrent l'écran de fermeture à l'heure dite ;
+   - une demande qui attend l'accord rend l'adresse de JFD, pour que PLATEFORME ouvre chez la personne un COURRIEL DÉJÀ RÉDIGÉ.
    ================================================================== */
 const PLAGE = { debut: 8, fin: 19 };
 const HEURE_MS = 3600 * 1000;
@@ -225,6 +233,26 @@ function lundiSemaine(maintenant) {
   return (maintenant || Date.now()) - (((js + 6) % 7) * 24 * 60 + p.h * 60 + p.mn) * 60000;
 }
 const estAdminGeneral = (sql, personneId) => adminGeneralDe(sql, personneId);   // profil « Admin général » (tous)
+// lot 10 : hors plage pour l'administrateur général, les notaires associés et les notaires salariés
+const NOTAIRE = /^\s*notaire(?!\s+stagiaire)\b/i;
+async function libreDePlage(sql, personneId) {
+  if (await estAdminGeneral(sql, personneId)) return true;
+  try {
+    const r = await sql`SELECT categorie, fonction_c FROM carnet_personne WHERE id = ${personneId}`;
+    if (!r.length) return false;
+    return r[0].categorie === "associe" || NOTAIRE.test(dechiffrer(r[0].fonction_c) || "");
+  } catch { return false; }
+}
+// lot 10 : minuit (heure de Paris) du jour en cours, en ms
+function minuitParis(maintenant) {
+  const t = maintenant || Date.now(), p = paris(new Date(t));
+  return t - (t % 60000) + ((24 * 60) - (p.h * 60 + p.mn)) * 60000;
+}
+// lot 10 : quand l'accès de la personne prend-il fin ? null = pas de fin (hors plage pour elle)
+function finAcces(pl, urgenceFin) {
+  const finJour = pl.ouvert ? pl.debutJour + (PLAGE.fin - PLAGE.debut) * HEURE_MS : 0;
+  return Math.max(finJour, urgenceFin || 0) || null;
+}
 // accès d'urgence en cours (accordé d'office ou par JFD) ; table absente : aucun
 async function urgenceEnCours(sql, personneId) {
   try { const r = await sql`SELECT fin FROM carnet_urgence WHERE personne_id = ${personneId} AND statut IN ('auto', 'accordee') AND debut <= NOW() AND fin > NOW() ORDER BY fin DESC LIMIT 1`;
@@ -249,8 +277,10 @@ async function demanderUrgence(sql, k, pl, motif) {
       await sql`INSERT INTO carnet_urgence (personne_id, statut, motif) VALUES (${k.personne_id}, 'attente', ${motif})`;
       await journaliser(sql, k.personne_id, nomComplet(k), "accès d'urgence demandé (accord de l'administrateur)", motif || null, "personne");
     }
-    return { accorde: false, attente: true, message: (pl.ouvre ? "Votre heure d'urgence de la semaine a déjà servi : " : "Le week-end et les jours fériés, ")
-      + "la demande est transmise à Jean-François Dumetz. Dès son accord, vous pourrez vous connecter pendant une heure." };
+    // lot 10 : l'adresse de JFD part avec la réponse, pour le courriel déjà rédigé qu'ouvre PLATEFORME
+    return { accorde: false, attente: true, contact: await contactAdmin(sql), personne: nomComplet(k),
+      message: (pl.ouvre ? "Votre heure d'urgence de la semaine a déjà servi : " : "Le week-end et les jours fériés, ")
+      + "la demande est transmise à Jean-François Dumetz. Envoyez-lui aussi le courriel préparé. Dès son accord, vous pourrez vous connecter jusqu'à minuit." };
   } catch (e) {
     if (/carnet_urgence/.test(String(e && e.message))) return { accorde: false, indisponible: true, message: "L'accès d'urgence n'est pas encore en service : prévenez Jean-François Dumetz." };
     throw e;
@@ -368,7 +398,8 @@ const actionsPersonnes = {
     }
     // 08/12/2026 : plage d'accès de 8 h à 19 h, jours ouvrés (le mot de passe et le code sont vérifiés avant d'en rien dire)
     const pl = plage();
-    if (!pl.ouvert && !(await estAdminGeneral(sql, k.personne_id)) && !(await urgenceEnCours(sql, k.personne_id))) {
+    const libre = await libreDePlage(sql, k.personne_id);   // lot 10
+    if (!pl.ouvert && !libre && !(await urgenceEnCours(sql, k.personne_id))) {
       // le poste reconnu (code du téléphone déjà consommé) est rendu avec l'écran de fermeture : la demande d'urgence le renverra
       if (c.urgence !== true) throw refusFerme(pl, poste ? { poste } : null);
       const u = await demanderUrgence(sql, k, pl, texte(c.motif, 300));
@@ -376,7 +407,9 @@ const actionsPersonnes = {
     }
     await sql`UPDATE carnet_compte SET echecs = 0, bloque_jusqua = NULL, derniere_connexion = NOW() WHERE personne_id = ${k.personne_id}`;
     const j = creerJetonPersonne(k.personne_id, c.lanceur === true && c._origine === ORIGINE_LANCEUR && !k.provisoire);
+    const plageFin = libre ? null : finAcces(plage(), await urgenceEnCours(sql, k.personne_id));   // lot 10
     return { jeton: j.jeton, expire: j.expire, provisoire: !!k.provisoire, poste, double: etatDouble(k), personne: { prenom: k.prenom, nom: k.nom }, contact: await contactAdmin(sql),
+      plage: { libre, fin: plageFin, urgence: !libre && !plage().ouvert },
       acces: k.provisoire ? {} : await accesDe(sql, k.personne_id), actes_taxes: k.provisoire ? false : await actesTaxesDe(sql, k.personne_id) };
   },
 
@@ -410,11 +443,13 @@ const actionsPersonnes = {
     if (!r.length || !r[0].actif || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     // 08/12/2026 : hors plage, plus d'accès (sauf administrateur général ou accès d'urgence en cours) ; dans la plage, une
     // connexion d'un jour antérieur ne vaut plus : on se connecte chaque matin
-    const admin = await estAdminGeneral(sql, j.id);
-    if (!admin) {
+    const admin = await estAdminGeneral(sql, j.id), libre = admin || await libreDePlage(sql, j.id);   // lot 10 : notaires hors plage
+    let plageFin = null, enUrgence = false;
+    if (!libre) {
       const pl = plage(), urgence = await urgenceEnCours(sql, j.id);
       if (!pl.ouvert && !urgence) throw refusFerme(pl);
       if (pl.ouvert && !urgence && j.emis < pl.debutJour - 30 * 60000) throw new Refus(401, "Bonjour ! La connexion se refait chaque matin : reconnectez-vous.");
+      plageFin = finAcces(pl, urgence); enUrgence = !pl.ouvert || (urgence > 0 && urgence >= plageFin);
     }
     let urgences;
     if (admin) { try { urgences = (await sql`SELECT u.id, u.motif, u.demande_le, p.prenom, p.nom FROM carnet_urgence u JOIN carnet_personne p ON p.id = u.personne_id
@@ -422,12 +457,13 @@ const actionsPersonnes = {
       catch { urgences = undefined; } }
     return { provisoire: !!r[0].provisoire, personne: { prenom: r[0].prenom, nom: r[0].nom }, double: etatDouble(r[0]), contact: await contactAdmin(sql), acces: r[0].provisoire ? {} : await accesDe(sql, j.id), urgences,
       actes_taxes: r[0].provisoire ? false : await actesTaxesDe(sql, j.id),
+      plage: { libre, fin: plageFin, urgence: enUrgence },   // lot 10 : l'outil prévient avant la fin
       // 08/12/2026 (arbitrage de JFD du 04/12, COMMENTE) : les outils reconnaissent l'administrateur général par sa connexion,
       // et non plus par un mot de passe à part
       admin_general: r[0].provisoire ? false : await adminGeneralDe(sql, j.id) };
   },
 
-  // 08/12/2026 — l'administrateur général accorde ou refuse un accès d'urgence (une heure à compter de son accord)
+  // 08/12/2026 — l'administrateur général accorde ou refuse un accès d'urgence ; lot 10 : accordé jusqu'à minuit (heure de Paris)
   async p_urgence_decider(sql, c) {
     const j = lireJetonPersonne(c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     if (!(await estAdminGeneral(sql, j.id))) throw new Refus(403, "Réservé à l'administrateur général.");
@@ -435,11 +471,11 @@ const actionsPersonnes = {
     if (!id || !["accorder", "refuser"].includes(c.decision)) throw new Refus(400, "Décision illisible.");
     const qui = await sql`SELECT prenom, nom FROM carnet_personne WHERE id = ${j.id}`, nomAdmin = nomComplet(qui[0] || {});
     const r = oui
-      ? await sql`UPDATE carnet_urgence SET statut = 'accordee', debut = NOW(), fin = NOW() + INTERVAL '1 hour', decide_par = ${nomAdmin}, decide_le = NOW() WHERE id = ${id} AND statut = 'attente' RETURNING personne_id`
+      ? await sql`UPDATE carnet_urgence SET statut = 'accordee', debut = NOW(), fin = ${new Date(minuitParis()).toISOString()}::timestamptz, decide_par = ${nomAdmin}, decide_le = NOW() WHERE id = ${id} AND statut = 'attente' RETURNING personne_id`
       : await sql`UPDATE carnet_urgence SET statut = 'refusee', decide_par = ${nomAdmin}, decide_le = NOW() WHERE id = ${id} AND statut = 'attente' RETURNING personne_id`;
     if (!r.length) throw new Refus(404, "Demande introuvable ou déjà tranchée.");
     const p = await sql`SELECT prenom, nom FROM carnet_personne WHERE id = ${r[0].personne_id}`;
-    await journaliser(sql, r[0].personne_id, nomComplet(p[0] || {}), oui ? "accès d'urgence accordé (une heure)" : "accès d'urgence refusé", "par " + nomAdmin, "personne");
+    await journaliser(sql, r[0].personne_id, nomComplet(p[0] || {}), oui ? "accès d'urgence accordé jusqu'à minuit" : "accès d'urgence refusé", "par " + nomAdmin, "personne");
     return { ok: true, decision: c.decision };
   },
 
