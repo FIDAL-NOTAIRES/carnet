@@ -354,7 +354,7 @@ const etatDouble = (k) => ({ actif: !!(k && k.totp_actif), exigee: doubleExigee(
 // = ligne de carnet_outil) ; l'administrateur général voit tout. Le journal commun garde chaque OUVERTURE d'outil
 // par un testeur et chaque RETOUR (appréciation par étoiles sur plusieurs critères + commentaires), par appli.
 // Résumé pour le courriel d'un lundi sur deux : GET ?action=test_resume&cle=<FIDALTEST_CLE> (24 caractères au moins).
-const TEST_OUTILS = { histo: "HISTO", paint: "PAINT", redpar: "REDPAR", travaux: "TRAVAUX" };
+const TEST_OUTILS = { histo: "HISTO", paint: "PAINT", redpar: "REDPAR", travaux: "TRAVAUX", vitis: "VITIS" };   // VITIS ajouté le 12/12/2026
 const TEST_CRITERES = { ergonomie: "Ergonomie", facilite: "Facilité de prise en main", rapidite: "Rapidité", fiabilite: "Fiabilité des résultats", utilite: "Utilité au quotidien" };
 const TEST_COMMENTAIRES = { bien: "Ce qui fonctionne bien", bloque: "Ce qui bloque ou manque", idee: "Suggestion d'amélioration" };
 async function preparerTest(sql) {
