@@ -349,7 +349,79 @@ const etatDouble = (k) => ({ actif: !!(k && k.totp_actif), exigee: doubleExigee(
 
 
 // actions ouvertes aux personnes (sans session d'administrateur)
+// ---------- FIDAL Test (12/12/2026, arbitrages vocaux de JFD du 12/12) ----------
+// Réservé aux TESTEURS : outil « fidaltest » ouvert par un profil (colonne « FIDAL Test » du tableau des accès,
+// = ligne de carnet_outil) ; l'administrateur général voit tout. Le journal commun garde chaque OUVERTURE d'outil
+// par un testeur et chaque RETOUR (appréciation par étoiles sur plusieurs critères + commentaires), par appli.
+// Résumé pour le courriel d'un lundi sur deux : GET ?action=test_resume&cle=<FIDALTEST_CLE> (24 caractères au moins).
+const TEST_OUTILS = { histo: "HISTO", paint: "PAINT", redpar: "REDPAR", travaux: "TRAVAUX" };
+const TEST_CRITERES = { ergonomie: "Ergonomie", facilite: "Facilité de prise en main", rapidite: "Rapidité", fiabilite: "Fiabilité des résultats", utilite: "Utilité au quotidien" };
+const TEST_COMMENTAIRES = { bien: "Ce qui fonctionne bien", bloque: "Ce qui bloque ou manque", idee: "Suggestion d'amélioration" };
+async function preparerTest(sql) {
+  await sql`CREATE TABLE IF NOT EXISTS carnet_test (id SERIAL PRIMARY KEY, personne_id INTEGER NOT NULL, genre TEXT NOT NULL,
+    outil TEXT NOT NULL, notes JSONB, commentaires JSONB, le TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
+}
+async function testeur(sql, c) {
+  const j = lireJetonPersonne(c.jeton);
+  if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+  const r = await sql`SELECT c.provisoire, c.mdp_le, p.prenom, p.nom, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
+  if (!r.length || !r[0].actif || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+  if (r[0].provisoire) throw new Refus(400, "Choisissez d'abord votre mot de passe.");
+  const admin = await estAdminGeneral(sql, j.id);
+  if (!admin && !((await accesDe(sql, j.id)).fidaltest > 0)) throw new Refus(403, "FIDAL Test est réservé aux testeurs désignés.");
+  await preparerTest(sql);
+  return { id: j.id, admin, nom: nomComplet(r[0]) };
+}
+function lignesTest(rows) {
+  return rows.map((x) => ({ id: Number(x.id), genre: x.genre, outil: x.outil, nom_outil: TEST_OUTILS[x.outil] || x.outil, testeur: [x.prenom, x.nom].filter(Boolean).join(" "),
+    notes: x.notes || null, commentaires: x.commentaires || null, le: new Date(x.le).toISOString() }));
+}
+async function resumeTest(sql, jours) {
+  await preparerTest(sql);
+  const n = Math.min(Math.max(parseInt(jours, 10) || 14, 1), 92);
+  const rows = await sql`SELECT t.*, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id
+    WHERE t.le > NOW() - make_interval(days => ${n}::int) ORDER BY t.outil, t.le`;
+  const L = lignesTest(rows), parOutil = {};
+  for (const id of Object.keys(TEST_OUTILS)) parOutil[id] = { outil: TEST_OUTILS[id], ouvertures: 0, testeurs: [], retours: [], moyennes: {} };
+  for (const x of L) {
+    const o = parOutil[x.outil]; if (!o) continue;
+    if (x.genre === "ouverture") { o.ouvertures++; if (!o.testeurs.includes(x.testeur)) o.testeurs.push(x.testeur); }
+    else o.retours.push({ testeur: x.testeur, le: x.le, notes: x.notes, commentaires: x.commentaires });
+  }
+  for (const o of Object.values(parOutil)) for (const k of Object.keys(TEST_CRITERES)) {
+    const v = o.retours.map((r) => Number(r.notes && r.notes[k])).filter((x) => x >= 1 && x <= 5);
+    o.moyennes[k] = v.length ? Math.round((v.reduce((a, b) => a + b, 0) / v.length) * 10) / 10 : null;
+  }
+  return { outil: "FIDAL Test", genere_le: new Date().toISOString(), periode_jours: n, criteres: TEST_CRITERES, commentaires: TEST_COMMENTAIRES, par_outil: Object.values(parOutil) };
+}
+
 const actionsPersonnes = {
+  // FIDAL Test : ouverture d'un outil par un testeur (traçage au journal)
+  async t_ouverture(sql, c) {
+    const t = await testeur(sql, c), outil = texte(c.outil, 20);
+    if (!TEST_OUTILS[outil]) throw new Refus(400, "Outil inconnu.");
+    await sql`INSERT INTO carnet_test (personne_id, genre, outil) VALUES (${t.id}, 'ouverture', ${outil})`;
+    return { ok: true };
+  },
+  // FIDAL Test : retour d'un testeur — une note de 1 à 5 par critère (au moins une), commentaires facultatifs
+  async t_retour(sql, c) {
+    const t = await testeur(sql, c), outil = texte(c.outil, 20);
+    if (!TEST_OUTILS[outil]) throw new Refus(400, "Choisissez l'outil essayé.");
+    const notes = {}, commentaires = {};
+    for (const k of Object.keys(TEST_CRITERES)) { const v = Math.round(Number(c.notes && c.notes[k])); if (v >= 1 && v <= 5) notes[k] = v; }
+    for (const k of Object.keys(TEST_COMMENTAIRES)) { const v = String((c.commentaires && c.commentaires[k]) || "").trim().slice(0, 2000); if (v) commentaires[k] = v; }
+    if (!Object.keys(notes).length && !Object.keys(commentaires).length) throw new Refus(400, "Donnez au moins une note ou un commentaire.");
+    await sql`INSERT INTO carnet_test (personne_id, genre, outil, notes, commentaires) VALUES (${t.id}, 'retour', ${outil}, ${JSON.stringify(notes)}::jsonb, ${JSON.stringify(commentaires)}::jsonb)`;
+    return { ok: true };
+  },
+  // FIDAL Test : le testeur voit ses retours ; l'administrateur général voit le journal complet (retours et ouvertures)
+  async t_journal(sql, c) {
+    const t = await testeur(sql, c);
+    const rows = t.admin
+      ? await sql`SELECT t.*, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id ORDER BY t.le DESC LIMIT 500`
+      : await sql`SELECT t.*, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id WHERE t.personne_id = ${t.id} AND t.genre = 'retour' ORDER BY t.le DESC LIMIT 200`;
+    return { admin: t.admin, outils: TEST_OUTILS, criteres: TEST_CRITERES, commentaires: TEST_COMMENTAIRES, lignes: lignesTest(rows) };
+  },
   async p_connexion(sql, c) {
     await preparerDouble(sql);
     const identifiant = texte(c.identifiant, 120).toLowerCase(), mdp = String(c.mdp || "");
@@ -846,6 +918,16 @@ module.exports = async (req, res) => {
       if (!r.length) { await new Promise((x) => setTimeout(x, 500)); return fin(401, { erreur: "Clé d'accès refusée." }); }
       return fin(200, { personnes: await personnes(sql, q.inactifs === "1") });
     } catch (e) { console.error("[carnet] lecture", e); return fin(500, { erreur: "Erreur serveur" }); }
+  }
+
+  // ----- FIDAL Test : résumé des retours pour le courriel d'un lundi sur deux (tâche planifiée, avec sa clé) -----
+  if (req.method === "GET" && q.action === "test_resume") {
+    const attendu = String(process.env.FIDALTEST_CLE || "");
+    if (attendu.length < 24) return fin(503, { erreur: "Résumé fermé : FIDALTEST_CLE absente sur le projet (24 caractères au moins)." });
+    if (!egalSur(String(q.cle || ""), attendu)) { await new Promise((x) => setTimeout(x, 500)); return fin(403, { erreur: "Clé refusée." }); }
+    if (manque.length || !cleOk) return fin(503, { erreur: "CARNET n'est pas configuré." });
+    try { return fin(200, await resumeTest(neon(process.env.DATABASE_URL), q.jours)); }
+    catch (e) { console.error("[carnet] test_resume", e); return fin(500, { erreur: "Erreur serveur" }); }
   }
 
   // ----- ronde hebdomadaire automatique (tâche planifiée Vercel, dimanche soir) -----
