@@ -382,10 +382,16 @@ async function resumeTest(sql, jours) {
   const rows = await sql`SELECT t.*, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id
     WHERE t.le > NOW() - make_interval(days => ${n}::int) ORDER BY t.outil, t.le`;
   const L = lignesTest(rows), parOutil = {};
-  for (const id of Object.keys(TEST_OUTILS)) parOutil[id] = { outil: TEST_OUTILS[id], ouvertures: 0, testeurs: [], retours: [], moyennes: {} };
+  for (const id of Object.keys(TEST_OUTILS)) parOutil[id] = { outil: TEST_OUTILS[id], ouvertures: 0, testeurs: [], retours: [], moyennes: {}, erreurs: [] };
   for (const x of L) {
     const o = parOutil[x.outil]; if (!o) continue;
     if (x.genre === "ouverture") { o.ouvertures++; if (!o.testeurs.includes(x.testeur)) o.testeurs.push(x.testeur); }
+    else if (x.genre === "erreur") {   // 13/12/2026 : erreurs regroupées par message (nombre, testeurs, dernière fois)
+      const m = (x.commentaires && x.commentaires.message) || "";
+      let e = o.erreurs.find((y) => y.message === m);
+      if (!e) { e = { message: m, nombre: 0, testeurs: [], derniere: x.le }; o.erreurs.push(e); }
+      e.nombre++; if (!e.testeurs.includes(x.testeur)) e.testeurs.push(x.testeur); e.derniere = x.le;
+    }
     else o.retours.push({ testeur: x.testeur, le: x.le, notes: x.notes, commentaires: x.commentaires });
   }
   for (const o of Object.values(parOutil)) for (const k of Object.keys(TEST_CRITERES)) {
@@ -412,6 +418,19 @@ const actionsPersonnes = {
     for (const k of Object.keys(TEST_COMMENTAIRES)) { const v = String((c.commentaires && c.commentaires[k]) || "").trim().slice(0, 2000); if (v) commentaires[k] = v; }
     if (!Object.keys(notes).length && !Object.keys(commentaires).length) throw new Refus(400, "Donnez au moins une note ou un commentaire.");
     await sql`INSERT INTO carnet_test (personne_id, genre, outil, notes, commentaires) VALUES (${t.id}, 'retour', ${outil}, ${JSON.stringify(notes)}::jsonb, ${JSON.stringify(commentaires)}::jsonb)`;
+    return { ok: true };
+  },
+  /* 13/12/2026 (JFD « ok » : erreurs notées automatiquement) — FIDAL Test : une erreur affichée par un outil à un
+     testeur est inscrite au journal (genre « erreur », message dans commentaires.message, 300 caractères au plus).
+     Le même message, du même testeur, pour le même outil n'est inscrit qu'une fois par tranche de 10 minutes. */
+  async t_erreur(sql, c) {
+    const t = await testeur(sql, c), outil = texte(c.outil, 20);
+    if (!TEST_OUTILS[outil]) throw new Refus(400, "Outil inconnu.");
+    const message = String(c.message || "").replace(/\s+/g, " ").trim().slice(0, 300);
+    if (!message) throw new Refus(400, "Message vide.");
+    const deja = await sql`SELECT 1 FROM carnet_test WHERE personne_id = ${t.id} AND genre = 'erreur' AND outil = ${outil}
+      AND commentaires->>'message' = ${message} AND le > NOW() - INTERVAL '10 minutes' LIMIT 1`;
+    if (!deja.length) await sql`INSERT INTO carnet_test (personne_id, genre, outil, commentaires) VALUES (${t.id}, 'erreur', ${outil}, ${JSON.stringify({ message })}::jsonb)`;
     return { ok: true };
   },
   // FIDAL Test : le testeur voit ses retours ; l'administrateur général voit le journal complet (retours et ouvertures)
