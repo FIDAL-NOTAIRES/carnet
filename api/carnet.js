@@ -1003,6 +1003,28 @@ module.exports = async (req, res) => {
     catch (e) { console.error("[carnet] test_resume", e); return fin(500, { erreur: "Erreur serveur" }); }
   }
 
+  // ----- ronde mensuelle des coordonnées (tâche planifiée, même clé que le résumé FIDAL Test) -----
+  // GET ?action=coordonnees&cle=<FIDALTEST_CLE> : personnes actives dont le poste, le téléphone, le courriel ou le site manque.
+  if (req.method === "GET" && q.action === "coordonnees") {
+    const attendu = String(process.env.FIDALTEST_CLE || "");
+    if (attendu.length < 24) return fin(503, { erreur: "Ronde fermée : FIDALTEST_CLE absente sur le projet." });
+    if (!egalSur(String(q.cle || ""), attendu)) { await new Promise((x) => setTimeout(x, 500)); return fin(403, { erreur: "Clé refusée." }); }
+    if (manque.length || !cleOk) return fin(503, { erreur: "CARNET n'est pas configuré." });
+    try {
+      const tous = await personnes(neon(process.env.DATABASE_URL), false);
+      const incomplets = [];
+      for (const p of tous) {
+        const manquants = [];
+        if (!p.fonction) manquants.push("poste");
+        if (!p.telephone) manquants.push(p.portable ? "téléphone (ligne directe ; portable renseigné)" : "téléphone");
+        if (!p.courriel) manquants.push("courriel");
+        if (!p.site_id) manquants.push("site");
+        if (manquants.length) incomplets.push({ nom: nomComplet(p), categorie: p.categorie, sans_signature: p.sans_signature, maj_le: p.maj_le, manquants });
+      }
+      return fin(200, { genere_le: new Date().toISOString(), personnes_actives: tous.length, complets: tous.length - incomplets.length, incomplets });
+    } catch (e) { console.error("[carnet] coordonnees", e); return fin(500, { erreur: "Erreur serveur" }); }
+  }
+
   // ----- ronde hebdomadaire automatique (tâche planifiée Vercel, dimanche soir) -----
   if (req.method === "GET" && q.action === "ronde") {
     const attendu = process.env.CRON_SECRET ? "Bearer " + process.env.CRON_SECRET : "";
