@@ -355,6 +355,11 @@ const etatDouble = (k) => ({ actif: !!(k && k.totp_actif), exigee: doubleExigee(
 // par un testeur et chaque RETOUR (appréciation par étoiles sur plusieurs critères + commentaires), par appli.
 // Résumé pour le courriel d'un lundi sur deux : GET ?action=test_resume&cle=<FIDALTEST_CLE> (24 caractères au moins).
 const TEST_OUTILS = { histo: "HISTO", paint: "PAINT", redpar: "REDPAR", travaux: "TRAVAUX", vitis: "VITIS" };   // VITIS ajouté le 12/12/2026
+/* 14/12/2026 (JFD, vocal) — DEUX NIVEAUX DE TEST : « FIDAL Test » pour les petites applis (colonne « FIDAL Test »,
+   outil « fidaltest ») et « Test Maître » pour les outils maîtres mis à l'essai (colonne « Test Maître », outil
+   « fidaltestmaitre ») ; deux colonnes distinctes pour donner l'un, l'autre ou les deux. VITIS = Test Maître. */
+const TEST_NIVEAU = { vitis: "maitre" };
+const droitTest = (outil) => (TEST_NIVEAU[outil] === "maitre" ? "fidaltestmaitre" : "fidaltest");
 const TEST_CRITERES = { ergonomie: "Ergonomie", facilite: "Facilité de prise en main", rapidite: "Rapidité", fiabilite: "Fiabilité des résultats", utilite: "Utilité au quotidien" };
 const TEST_COMMENTAIRES = { bien: "Ce qui fonctionne bien", bloque: "Ce qui bloque ou manque", idee: "Suggestion d'amélioration" };
 async function preparerTest(sql) {
@@ -368,9 +373,16 @@ async function testeur(sql, c) {
   if (!r.length || !r[0].actif || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
   if (r[0].provisoire) throw new Refus(400, "Choisissez d'abord votre mot de passe.");
   const admin = await estAdminGeneral(sql, j.id);
-  if (!admin && !((await accesDe(sql, j.id)).fidaltest > 0)) throw new Refus(403, "FIDAL Test est réservé aux testeurs désignés.");
+  const droits = admin ? {} : await accesDe(sql, j.id);
+  if (!admin && !(droits.fidaltest > 0) && !(droits.fidaltestmaitre > 0)) throw new Refus(403, "FIDAL Test est réservé aux testeurs désignés.");
   await preparerTest(sql);
-  return { id: j.id, admin, nom: nomComplet(r[0]) };
+  return { id: j.id, admin, droits, nom: nomComplet(r[0]) };
+}
+// 14/12/2026 : un testeur n'agit que sur les outils de son niveau (FIDAL Test ou Test Maître) ; l'administrateur général sur tous
+function outilTesteur(t, outil, refus) {
+  if (!TEST_OUTILS[outil]) throw new Refus(400, refus || "Outil inconnu.");
+  if (!t.admin && !(t.droits[droitTest(outil)] > 0))
+    throw new Refus(403, TEST_NIVEAU[outil] === "maitre" ? "Cet outil est réservé aux testeurs « Test Maître »." : "Cet outil est réservé aux testeurs « FIDAL Test ».");
 }
 function lignesTest(rows) {
   return rows.map((x) => ({ id: Number(x.id), genre: x.genre, outil: x.outil, nom_outil: TEST_OUTILS[x.outil] || x.outil, testeur: [x.prenom, x.nom].filter(Boolean).join(" "),
@@ -382,7 +394,7 @@ async function resumeTest(sql, jours) {
   const rows = await sql`SELECT t.*, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id
     WHERE t.le > NOW() - make_interval(days => ${n}::int) ORDER BY t.outil, t.le`;
   const L = lignesTest(rows), parOutil = {};
-  for (const id of Object.keys(TEST_OUTILS)) parOutil[id] = { outil: TEST_OUTILS[id], ouvertures: 0, testeurs: [], retours: [], moyennes: {}, erreurs: [] };
+  for (const id of Object.keys(TEST_OUTILS)) parOutil[id] = { outil: TEST_OUTILS[id], niveau: TEST_NIVEAU[id] === "maitre" ? "Test Maître" : "FIDAL Test", ouvertures: 0, testeurs: [], retours: [], moyennes: {}, erreurs: [] };
   for (const x of L) {
     const o = parOutil[x.outil]; if (!o) continue;
     if (x.genre === "ouverture") { o.ouvertures++; if (!o.testeurs.includes(x.testeur)) o.testeurs.push(x.testeur); }
@@ -436,14 +448,14 @@ const actionsPersonnes = {
   // FIDAL Test : ouverture d'un outil par un testeur (traçage au journal)
   async t_ouverture(sql, c) {
     const t = await testeur(sql, c), outil = texte(c.outil, 20);
-    if (!TEST_OUTILS[outil]) throw new Refus(400, "Outil inconnu.");
+    outilTesteur(t, outil);
     await sql`INSERT INTO carnet_test (personne_id, genre, outil) VALUES (${t.id}, 'ouverture', ${outil})`;
     return { ok: true };
   },
   // FIDAL Test : retour d'un testeur — une note de 1 à 5 par critère (au moins une), commentaires facultatifs
   async t_retour(sql, c) {
     const t = await testeur(sql, c), outil = texte(c.outil, 20);
-    if (!TEST_OUTILS[outil]) throw new Refus(400, "Choisissez l'outil essayé.");
+    outilTesteur(t, outil, "Choisissez l'outil essayé.");
     const notes = {}, commentaires = {};
     for (const k of Object.keys(TEST_CRITERES)) { const v = Math.round(Number(c.notes && c.notes[k])); if (v >= 1 && v <= 5) notes[k] = v; }
     for (const k of Object.keys(TEST_COMMENTAIRES)) { const v = String((c.commentaires && c.commentaires[k]) || "").trim().slice(0, 2000); if (v) commentaires[k] = v; }
@@ -456,7 +468,7 @@ const actionsPersonnes = {
      Le même message, du même testeur, pour le même outil n'est inscrit qu'une fois par tranche de 10 minutes. */
   async t_erreur(sql, c) {
     const t = await testeur(sql, c), outil = texte(c.outil, 20);
-    if (!TEST_OUTILS[outil]) throw new Refus(400, "Outil inconnu.");
+    outilTesteur(t, outil);
     const message = String(c.message || "").replace(/\s+/g, " ").trim().slice(0, 300);
     if (!message) throw new Refus(400, "Message vide.");
     const deja = await sql`SELECT 1 FROM carnet_test WHERE personne_id = ${t.id} AND genre = 'erreur' AND outil = ${outil}
@@ -470,7 +482,7 @@ const actionsPersonnes = {
     const rows = t.admin
       ? await sql`SELECT t.*, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id ORDER BY t.le DESC LIMIT 500`
       : await sql`SELECT t.*, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id WHERE t.personne_id = ${t.id} AND t.genre = 'retour' ORDER BY t.le DESC LIMIT 200`;
-    return { admin: t.admin, outils: TEST_OUTILS, criteres: TEST_CRITERES, commentaires: TEST_COMMENTAIRES, lignes: lignesTest(rows) };
+    return { admin: t.admin, outils: TEST_OUTILS, niveaux: TEST_NIVEAU, criteres: TEST_CRITERES, commentaires: TEST_COMMENTAIRES, lignes: lignesTest(rows) };
   },
   async p_connexion(sql, c) {
     await preparerDouble(sql);
