@@ -150,6 +150,7 @@ table.acces td.prof{text-align:center;padding:4px 8px}
     <button type="button" data-vue="import">Import initial</button>
     <button type="button" data-vue="cles">Clés des outils</button>
     <button type="button" data-vue="ronde">Ronde Drive</button>
+    <button type="button" data-vue="usage">Usage</button>
     <button type="button" data-vue="journal">Journal</button>
     <button type="button" id="deconnexion">Se déconnecter</button>
   </nav>
@@ -227,7 +228,7 @@ document.getElementById('menu').addEventListener('click', function (e) {
   afficher();
 });
 function charger() { return api('liste').then(function (d) { DONNEES = d; afficher(); }).catch(function (err) { if (err.message !== 'session') alert(err.message); }); }
-function afficher() { zone.classList.toggle('large', VUE === 'acces'); ({ annuaire: vueAnnuaire, signatures: vueSignatures, acces: vueAcces, sites: vueSites, import: vueImport, cles: vueCles, ronde: vueRonde, journal: vueJournal })[VUE](); }
+function afficher() { zone.classList.toggle('large', VUE === 'acces'); ({ annuaire: vueAnnuaire, signatures: vueSignatures, acces: vueAcces, sites: vueSites, import: vueImport, cles: vueCles, ronde: vueRonde, journal: vueJournal, usage: vueUsage })[VUE](); }
 
 /* ---------- annuaire : 1er niveau actifs / inactifs, 2e niveau associés / collaborateurs ---------- */
 var RECH = '';
@@ -582,6 +583,31 @@ function vueRonde() {
 }
 
 /* ---------- journal ---------- */
+/* 14/12/2026 — MESURE DE L'USAGE : ouvertures d'outils depuis le lanceur, par mois, outil, site et personne
+   (aucun contenu de dossier). Une ouverture répétée dans les deux minutes compte une fois. */
+var USAGE_MOIS = null;
+function moisFr(m) { var p = String(m).split('-'); return ['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'][+p[1] - 1] + ' ' + p[0]; }
+function vueUsage() {
+  zone.innerHTML = '<div class="carte"><h2>Usage des outils</h2><p class="info">Ouvertures d’outils depuis le lanceur (FIDAL Apps et FIDAL Test) par les personnes connectées. Jamais le contenu d’un dossier. Une ouverture répétée dans les deux minutes compte une fois.</p><div id="lUsage" class="info">Chargement…</div></div>';
+  api('usage', { mois: USAGE_MOIS }).then(function (d) {
+    var el = document.getElementById('lUsage');
+    if (!d.mois.length) { el.innerHTML = 'Aucune ouverture notée pour l’instant : le compteur démarre avec la nouvelle version du lanceur.'; return; }
+    var outils = []; d.par_mois.forEach(function (x) { if (outils.indexOf(x.outil) < 0) outils.push(x.outil); });
+    var val = function (m, o, k) { var x = d.par_mois.filter(function (y) { return y.mois === m && y.outil === o; })[0]; return x ? x[k] : 0; };
+    outils.sort(function (a, b) { return val(d.choisi, b, 'n') - val(d.choisi, a, 'n') || a.localeCompare(b); });
+    var mois = d.mois.slice(-6);
+    var t = '<p><label>Mois détaillé : <select id="uMois">' + d.mois.slice().reverse().map(function (m) { return '<option value="' + m + '"' + (m === d.choisi ? ' selected' : '') + '>' + moisFr(m) + '</option>'; }).join('') + '</select></label></p>';
+    t += '<p><b>' + moisFr(d.choisi) + '</b> : ' + d.total.n + ' ouverture' + (d.total.n > 1 ? 's' : '') + ' par ' + d.total.personnes + ' personne' + (d.total.personnes > 1 ? 's' : '') + '.</p>';
+    t += '<h3>Par outil (ouvertures · personnes)</h3><div class="tableau"><table><thead><tr><th>Outil</th>' + mois.map(function (m) { return '<th>' + h(moisFr(m)) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      outils.map(function (o) { return '<tr><td><b>' + h(o.toUpperCase()) + '</b></td>' + mois.map(function (m) { var n = val(m, o, 'n'); return '<td>' + (n ? n + ' · ' + val(m, o, 'personnes') : '—') + '</td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>';
+    t += '<h3>Par site — ' + h(moisFr(d.choisi)) + '</h3><div class="tableau"><table><thead><tr><th>Site</th><th>Ouvertures</th><th>Personnes</th></tr></thead><tbody>' +
+      d.sites.map(function (x) { return '<tr><td>' + h(x.site) + '</td><td>' + x.n + '</td><td>' + x.personnes + '</td></tr>'; }).join('') + '</tbody></table></div>';
+    t += '<h3>Par personne — ' + h(moisFr(d.choisi)) + '</h3><div class="tableau"><table><thead><tr><th>Personne</th><th>Site</th><th>Ouvertures</th><th>Outils ouverts</th><th>Dernière</th></tr></thead><tbody>' +
+      d.personnes.map(function (x) { return '<tr><td>' + h(x.nom) + '</td><td>' + h(x.site) + '</td><td>' + x.n + '</td><td>' + h(x.outils.map(function (o) { return o.toUpperCase(); }).join(', ')) + '</td><td>' + dateFr(x.dernier) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+    el.innerHTML = t;
+    document.getElementById('uMois').onchange = function () { USAGE_MOIS = this.value; vueUsage(); };
+  }).catch(function (e) { document.getElementById('lUsage').textContent = 'Lecture impossible : ' + (e.message || e); });
+}
 function vueJournal() {
   zone.innerHTML = '<div class="carte"><h2>Journal des modifications</h2><p class="info">Quel champ a changé, quand, et pour qui — jamais les valeurs (500 dernières lignes).</p><div id="lJournal" class="info">Chargement…</div></div>';
   api('journal').then(function (d) {
