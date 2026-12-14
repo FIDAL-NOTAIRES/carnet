@@ -354,11 +354,11 @@ const etatDouble = (k) => ({ actif: !!(k && k.totp_actif), exigee: doubleExigee(
 // = ligne de carnet_outil) ; l'administrateur général voit tout. Le journal commun garde chaque OUVERTURE d'outil
 // par un testeur et chaque RETOUR (appréciation par étoiles sur plusieurs critères + commentaires), par appli.
 // Résumé pour le courriel d'un lundi sur deux : GET ?action=test_resume&cle=<FIDALTEST_CLE> (24 caractères au moins).
-const TEST_OUTILS = { histo: "HISTO", paint: "PAINT", redpar: "REDPAR", travaux: "TRAVAUX", vitis: "VITIS" };   // VITIS ajouté le 12/12/2026
+const TEST_OUTILS = { histo: "HISTO", paint: "PAINT", redpar: "REDPAR", travaux: "TRAVAUX", vitis: "VITIS", partage: "PARTAGE" };   // VITIS ajouté le 12/12/2026 ; PARTAGE le 14/12/2026 (Test Maître)
 /* 14/12/2026 (JFD, vocal) — DEUX NIVEAUX DE TEST : « FIDAL Test » pour les petites applis (colonne « FIDAL Test »,
    outil « fidaltest ») et « Test Maître » pour les outils maîtres mis à l'essai (colonne « Test Maître », outil
    « fidaltestmaitre ») ; deux colonnes distinctes pour donner l'un, l'autre ou les deux. VITIS = Test Maître. */
-const TEST_NIVEAU = { vitis: "maitre" };
+const TEST_NIVEAU = { vitis: "maitre", partage: "maitre" };   // 14/12/2026 (JFD) : PARTAGE ajouté à Test Maître
 const droitTest = (outil) => (TEST_NIVEAU[outil] === "maitre" ? "fidaltestmaitre" : "fidaltest");
 const TEST_CRITERES = { ergonomie: "Ergonomie", facilite: "Facilité de prise en main", rapidite: "Rapidité", fiabilite: "Fiabilité des résultats", utilite: "Utilité au quotidien" };
 const TEST_COMMENTAIRES = { bien: "Ce qui fonctionne bien", bloque: "Ce qui bloque ou manque", idee: "Suggestion d'amélioration" };
