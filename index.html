@@ -825,7 +825,8 @@ function exporterPdf(liste) {
    à lecture payante « standard » / « premium » ; aucun accès par défaut ; modèles par fonction ; identifiant + mot de passe.
    Arbitrage du 16/11 : le mot de passe provisoire part dans un brouillon Outlook que JFD envoie lui-même.
    ==================================================================== */
-var ADRESSE_ACCUEIL = 'https://phare-ashy.vercel.app';
+/* 14/12/2026 (JFD) : « pour l'instant », le courriel d'ouverture de compte renvoie vers FIDAL Test et non vers PLATEFORME (repasser à 'https://phare-ashy.vercel.app' le moment venu) */
+var ADRESSE_ACCUEIL = 'https://fidal-apps.vercel.app/?test';
 var ACCES = null, RECH_ACCES = '';
 var GROUPES_ACCES = ['Associés', 'Notaires salariés', 'Clercs', 'Négociation', 'Comptabilité', 'Formalités', 'Autres'];
 function groupeAcces(p) {
@@ -991,7 +992,7 @@ function corpsCourrielCompte(r) {
     P(r.nouveau ? 'Votre compte d’accès aux outils de l’étude est ouvert.' : 'Votre mot de passe d’accès aux outils de l’étude a été réinitialisé.') +
     P('Adresse : <a href="' + ADRESSE_ACCUEIL + '" style="color:#33838B">' + ADRESSE_ACCUEIL + '</a><br>Identifiant : <b>' + h(r.identifiant) + '</b><br>Mot de passe provisoire : <b>' + h(r.mdp) + '</b>') +
     P('À la première connexion, il vous sera demandé de remplacer ce mot de passe provisoire par un mot de passe personnel de dix caractères au moins. Le mot de passe provisoire est valable sept jours.') +
-    P('Les outils qui vous sont ouverts apparaissent sur la page d’accueil ; pour les autres, un bouton vous permet de m’en demander l’accès.') +
+    P('Les outils à l’essai qui vous sont ouverts apparaissent sur la page d’accueil de FIDAL Test, avec une tuile « Découvrir » pour les prendre en main et une tuile « Retour de test » pour nous donner votre avis.') +
     P('Bien cordialement,') + (moi ? signatureHTML(moi, false) : '');
   return '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="font-family:\'Segoe UI\',sans-serif;font-size:10pt;color:#0F2238">' + corps + '</body></html>';
 }
