@@ -119,6 +119,18 @@ async function accesDe(sql, personneId) {
     sql`SELECT id, premium, libre FROM carnet_outil`]);
   return calculerAcces(profils, !!(pers.length && pers[0].version_payante), outils);
 }
+// 14/12/2026 : personnes dont un profil allumé ouvre « fidaltestmaitre » (Test Maître) ; en cas d'erreur, ensemble vide
+async function testeursMaitre(sql) {
+  try {
+    const r = await sql`SELECT pp.personne_id, p.outils FROM carnet_profil_personne pp JOIN carnet_profil p ON p.id = pp.profil`;
+    const ids = new Set();
+    for (const x of r) {
+      const o = typeof x.outils === "string" ? JSON.parse(x.outils || "[]") : (x.outils || []);
+      if (Array.isArray(o) && o.includes("fidaltestmaitre")) ids.add(x.personne_id);
+    }
+    return ids;
+  } catch (e) { console.error("[carnet] testeursMaitre", e); return new Set(); }
+}
 // 26/11/2026 : la colonne « actes et taxes » ouvre le dossier des actes taxés (contrôle des calculateurs) ; l'admin général l'emporte.
 //   La colonne est lue par to_jsonb : tant que le script carnet_lot4 n'a pas été joué dans Neon, la réponse est simplement « non ».
 async function actesTaxesDe(sql, personneId) {
@@ -1001,7 +1013,12 @@ module.exports = async (req, res) => {
       const sql = neon(process.env.DATABASE_URL);
       const r = await sql`UPDATE carnet_cle SET dernier_usage = NOW() WHERE empreinte = ${sha256(cle).toString("base64url")} AND revoquee_le IS NULL RETURNING outil`;
       if (!r.length) { await new Promise((x) => setTimeout(x, 500)); return fin(401, { erreur: "Clé d'accès refusée." }); }
-      return fin(200, { personnes: await personnes(sql, q.inactifs === "1") });
+      // 14/12/2026 (JFD) : chaque personne porte « test_maitre » (profil donnant le droit « fidaltestmaitre » allumé) — PARTAGE
+      //   ajoute ainsi à sa liste des associés les testeurs qui ont la version complète des tests
+      const liste = await personnes(sql, q.inactifs === "1");
+      const maitres = await testeursMaitre(sql);
+      for (const p of liste) p.test_maitre = maitres.has(p.id);
+      return fin(200, { personnes: liste });
     } catch (e) { console.error("[carnet] lecture", e); return fin(500, { erreur: "Erreur serveur" }); }
   }
 
