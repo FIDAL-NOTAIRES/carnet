@@ -401,7 +401,38 @@ async function resumeTest(sql, jours) {
   return { outil: "FIDAL Test", genere_le: new Date().toISOString(), periode_jours: n, criteres: TEST_CRITERES, commentaires: TEST_COMMENTAIRES, par_outil: Object.values(parOutil) };
 }
 
+// ---------- MESURE DE L'USAGE (14/12/2026, piste 4 du 13/12 retenue par JFD, priorité élevée) ----------
+// Chaque ouverture d'un outil depuis le lanceur (FIDAL Apps, et FIDAL Test) par une personne connectée est notée :
+// qui, quel outil, d'où, quand — JAMAIS le contenu d'un dossier. Une même ouverture répétée dans les deux minutes
+// n'est comptée qu'une fois. Lecture réservée à l'écran d'administration de CARNET (vue « Usage »).
+const USAGE_SOURCES = ["lanceur", "test", "phare"];
+let _usagePret = false;
+async function preparerUsage(sql) {
+  if (_usagePret) return;
+  await sql`CREATE TABLE IF NOT EXISTS carnet_usage (id SERIAL PRIMARY KEY, personne_id INTEGER NOT NULL, outil TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'lanceur', le TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
+  await sql`CREATE INDEX IF NOT EXISTS carnet_usage_le ON carnet_usage (le)`;
+  _usagePret = true;
+}
+async function personneConnectee(sql, c) {
+  const j = lireJetonPersonne(c.jeton);
+  if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+  const r = await sql`SELECT c.mdp_le, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
+  if (!r.length || !r[0].actif || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+  return j.id;
+}
+
 const actionsPersonnes = {
+  // mesure de l'usage : une ouverture d'outil (lanceur, FIDAL Test ou PHARE)
+  async u_ouverture(sql, c) {
+    const id = await personneConnectee(sql, c), outil = texte(c.outil, 30).toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{1,29}$/.test(outil)) throw new Refus(400, "Outil inconnu.");
+    const source = USAGE_SOURCES.includes(c.source) ? c.source : "lanceur";
+    await preparerUsage(sql);
+    const deja = await sql`SELECT 1 FROM carnet_usage WHERE personne_id = ${id} AND outil = ${outil} AND le > NOW() - INTERVAL '2 minutes' LIMIT 1`;
+    if (!deja.length) await sql`INSERT INTO carnet_usage (personne_id, outil, source) VALUES (${id}, ${outil}, ${source})`;
+    return { ok: true };
+  },
   // FIDAL Test : ouverture d'un outil par un testeur (traçage au journal)
   async t_ouverture(sql, c) {
     const t = await testeur(sql, c), outil = texte(c.outil, 20);
@@ -782,6 +813,29 @@ const actions = {
   // ronde avec le Drive lancée à la main depuis l'écran (simulation possible : rien n'est écrit)
   async ronde(sql, c) {
     return { ok: true, bilan: await ronde({ sql, personnes, journaliser, importer: actions.importer }, { simulation: !!c.simulation, origine: "ronde" }) };
+  },
+
+  // mesure de l'usage : tableau par mois, outil, site et personne (14/12/2026)
+  async usage(sql, c) {
+    await preparerUsage(sql);
+    const mois = /^\d{4}-\d{2}$/.test(String(c.mois || "")) ? String(c.mois) : null;
+    const parMois = await sql`SELECT to_char(le AT TIME ZONE 'Europe/Paris', 'YYYY-MM') AS mois, outil, COUNT(*)::int AS n, COUNT(DISTINCT personne_id)::int AS personnes
+      FROM carnet_usage WHERE le > NOW() - INTERVAL '13 months' GROUP BY 1, 2 ORDER BY 1, 2`;
+    const liste = [...new Set(parMois.map((x) => x.mois))].sort();
+    const choisi = mois || liste[liste.length - 1] || null;
+    let sites = [], gens = [], total = { n: 0, personnes: 0 };
+    if (choisi) {
+      sites = await sql`SELECT COALESCE(s.nom, 'Sans site') AS site, COUNT(*)::int AS n, COUNT(DISTINCT u.personne_id)::int AS personnes
+        FROM carnet_usage u JOIN carnet_personne p ON p.id = u.personne_id LEFT JOIN carnet_site s ON s.id = p.site_id
+        WHERE to_char(u.le AT TIME ZONE 'Europe/Paris', 'YYYY-MM') = ${choisi} GROUP BY 1 ORDER BY 2 DESC`;
+      gens = await sql`SELECT p.prenom, p.nom, COALESCE(s.nom, '') AS site, COUNT(*)::int AS n, array_agg(DISTINCT u.outil ORDER BY u.outil) AS outils, max(u.le) AS dernier
+        FROM carnet_usage u JOIN carnet_personne p ON p.id = u.personne_id LEFT JOIN carnet_site s ON s.id = p.site_id
+        WHERE to_char(u.le AT TIME ZONE 'Europe/Paris', 'YYYY-MM') = ${choisi} GROUP BY p.id, p.prenom, p.nom, s.nom ORDER BY 4 DESC, p.nom`;
+      const t = await sql`SELECT COUNT(*)::int AS n, COUNT(DISTINCT personne_id)::int AS personnes FROM carnet_usage WHERE to_char(le AT TIME ZONE 'Europe/Paris', 'YYYY-MM') = ${choisi}`;
+      total = t[0];
+    }
+    return { mois: liste, choisi, total, par_mois: parMois, sites,
+      personnes: gens.map((g) => ({ nom: [g.prenom, g.nom].filter(Boolean).join(" "), site: g.site, n: g.n, outils: g.outils, dernier: new Date(g.dernier).toISOString() })) };
   },
 
   async journal(sql) {
