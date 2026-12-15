@@ -64,7 +64,9 @@ const DUREE_LANCEUR_MS = 7 * 24 * 60 * 60 * 1000;
 const ORIGINE_LANCEUR = "https://fidal-apps.vercel.app";
 const MDP_LONGUEUR_MIN = 10;
 const ESSAIS_MAX = 5, BLOCAGE_MS = 15 * 60 * 1000;
-const ORIGINES_PERSONNES = ["https://phare-ashy.vercel.app", ORIGINE_LANCEUR]
+// 15/12/2026 (JFD : « on fait tout » sur PARTAGE) : PARTAGE AMIABLE se connecte par CARNET ; son adresse est inscrite ici,
+// en dur, pour ne pas avoir à recoller la valeur entière de la variable secrète CARNET_ORIGINES
+const ORIGINES_PERSONNES = ["https://phare-ashy.vercel.app", ORIGINE_LANCEUR, "https://partage-amiable.vercel.app"]
   .concat(String(process.env.CARNET_ORIGINES || "").split(",").map((x) => x.trim().replace(/\/+$/, "")).filter(Boolean));
 // le jeton d'une personne n'a pas la forme de celui de l'administrateur et n'est pas signé sur la même donnée :
 // il ne peut jamais ouvrir l'écran d'administration
