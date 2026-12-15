@@ -992,14 +992,54 @@ function corpsCourrielCompte(r) {
     P(r.nouveau ? 'Votre compte d’accès aux outils de l’étude est ouvert.' : 'Votre mot de passe d’accès aux outils de l’étude a été réinitialisé.') +
     P('Adresse : <a href="' + ADRESSE_ACCUEIL + '" style="color:#33838B">' + ADRESSE_ACCUEIL + '</a><br>Identifiant : <b>' + h(r.identifiant) + '</b><br>Mot de passe provisoire : <b>' + h(r.mdp) + '</b>') +
     P('À la première connexion, il vous sera demandé de remplacer ce mot de passe provisoire par un mot de passe personnel de dix caractères au moins. Le mot de passe provisoire est valable sept jours.') +
+    // 15/12/2026 (JFD) — mode d'emploi pour installer FIDAL Test comme une application sur le téléphone (repris du SMS du 14/12)
+    P('<b>Pour installer FIDAL Test comme une application sur votre téléphone :</b>') +
+    '<ol style="margin:0 0 10pt;padding-left:20pt">' +
+      '<li style="margin:0 0 4pt">Ouvrez le lien ci-dessus sur votre téléphone : sur iPhone dans <b>Safari</b>, sur Android dans <b>Chrome</b>.</li>' +
+      '<li style="margin:0 0 4pt">Sur iPhone : touchez le bouton <b>Partager</b> (le carré avec une flèche vers le haut), choisissez <b>« Sur l’écran d’accueil »</b>, puis <b>Ajouter</b>.<br>Sur Android : touchez le menu <b>⋮</b> en haut à droite, puis <b>« Installer l’application »</b> (ou « Ajouter à l’écran d’accueil »).</li>' +
+      '<li style="margin:0 0 4pt">Ouvrez ensuite FIDAL Test depuis l’icône verte de votre écran d’accueil et connectez-vous avec l’identifiant et le mot de passe ci-dessus.</li>' +
+    '</ol>' +
     P('Les outils à l’essai qui vous sont ouverts apparaissent sur la page d’accueil de FIDAL Test, avec une tuile « Découvrir » pour les prendre en main et une tuile « Retour de test » pour nous donner votre avis.') +
     P('Bien cordialement,') + (moi ? signatureHTML(moi, false) : '');
   return '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="font-family:\'Segoe UI\',sans-serif;font-size:10pt;color:#0F2238">' + corps + '</body></html>';
 }
+/* 15/12/2026 (JFD : « les logos de la signature n'apparaissent plus » dans le courriel ouvert) — les deux logos sont
+   désormais JOINTS AU COURRIEL (images intégrées, cid:) au lieu d'être appelés sur internet, qu'Outlook bloque.
+   Si la lecture d'un logo échoue, on garde son adresse internet comme avant. */
+var LOGOS_SIGNATURE = [
+  { url: 'https://connexion-omega.vercel.app/signature/logo-fidal-notaires.png', cid: 'logo-fidal-notaires@fidal' },
+  { url: 'https://connexion-omega.vercel.app/signature/logo-notaires-de-france.png', cid: 'logo-notaires-de-france@fidal' }
+];
+function lireLogo(l) {
+  return fetch(l.url, { cache: 'no-store' }).then(function (rep) { if (!rep.ok) throw new Error('logo'); return rep.arrayBuffer(); })
+    .then(function (buf) { var o = new Uint8Array(buf), b = ''; for (var i = 0; i < o.length; i += 0x8000) b += String.fromCharCode.apply(null, o.subarray(i, i + 0x8000)); return { cid: l.cid, url: l.url, nom: l.url.split('/').pop(), b64: btoa(b) }; })
+    .catch(function () { return null; });
+}
 function brouillonCompte(r) {
   var objet = r.nouveau ? 'Vos accès aux outils de l’étude' : 'Votre nouveau mot de passe pour les outils de l’étude';
-  var eml = ['X-Unsent: 1', 'To: ' + r.courriel, 'Subject: =?UTF-8?B?' + base64Utf8(objet) + '?=', 'MIME-Version: 1.0',
-    'Content-Type: text/html; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', base64Utf8(corpsCourrielCompte(r)).replace(/.{1,76}/g, '$&\r\n')].join('\r\n');
+  Promise.all(LOGOS_SIGNATURE.map(lireLogo)).then(function (logos) {
+    logos = logos.filter(Boolean);
+    var html = corpsCourrielCompte(r);
+    logos.forEach(function (l) { html = html.split('src="' + l.url + '"').join('src="cid:' + l.cid + '"'); });
+    var b64 = function (t) { return t.replace(/.{1,76}/g, '$&\r\n'); };
+    var tete = ['X-Unsent: 1', 'To: ' + r.courriel, 'Subject: =?UTF-8?B?' + base64Utf8(objet) + '?=', 'MIME-Version: 1.0'];
+    var eml;
+    if (!logos.length) {
+      eml = tete.concat(['Content-Type: text/html; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', b64(base64Utf8(html))]).join('\r\n');
+    } else {
+      var sep = '----=_carnet_' + Date.now().toString(36);
+      var parts = ['--' + sep, 'Content-Type: text/html; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', b64(base64Utf8(html))];
+      logos.forEach(function (l) {
+        parts.push('--' + sep, 'Content-Type: image/png; name="' + l.nom + '"', 'Content-Transfer-Encoding: base64',
+          'Content-ID: <' + l.cid + '>', 'Content-Disposition: inline; filename="' + l.nom + '"', '', b64(l.b64));
+      });
+      parts.push('--' + sep + '--', '');
+      eml = tete.concat(['Content-Type: multipart/related; type="text/html"; boundary="' + sep + '"', ''], parts).join('\r\n');
+    }
+    deposerEml(r, eml);
+  });
+}
+function deposerEml(r, eml) {
   var lien = document.createElement('a');
   lien.href = URL.createObjectURL(new Blob([eml], { type: 'message/rfc822' }));
   lien.download = ('Accès outils - ' + r.prenom + ' ' + r.nom).replace(/[\\/:*?"<>|]/g, '') + '.eml';
