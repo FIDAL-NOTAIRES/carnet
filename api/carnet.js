@@ -379,6 +379,27 @@ const TEST_COMMENTAIRES = { bien: "Ce qui fonctionne bien", bloque: "Ce qui bloq
 async function preparerTest(sql) {
   await sql`CREATE TABLE IF NOT EXISTS carnet_test (id SERIAL PRIMARY KEY, personne_id INTEGER NOT NULL, genre TEXT NOT NULL,
     outil TEXT NOT NULL, notes JSONB, commentaires JSONB, le TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
+  // 15/12/2026 (JFD « on code tout ») : retour traité (« Vous l'avez demandé, c'est fait »), photo d'écran, défi, vote
+  await sql`ALTER TABLE carnet_test ADD COLUMN IF NOT EXISTS traite_le TIMESTAMPTZ`;
+  await sql`ALTER TABLE carnet_test ADD COLUMN IF NOT EXISTS reponse TEXT`;
+  await sql`CREATE TABLE IF NOT EXISTS carnet_test_photo (test_id INTEGER PRIMARY KEY, donnees TEXT NOT NULL)`;
+  await sql`CREATE TABLE IF NOT EXISTS carnet_test_reglage (cle TEXT PRIMARY KEY, valeur JSONB NOT NULL, le TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
+  await sql`CREATE TABLE IF NOT EXISTS carnet_test_vote (personne_id INTEGER PRIMARY KEY, choix TEXT NOT NULL, le TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
+}
+/* 15/12/2026 — TEMPS GAGNÉ : dans le « Retour de test », le testeur dit combien de temps la tâche lui aurait pris sans
+   l'outil et combien elle a pris avec (minutes) ; rangé dans notes.temps_sans / notes.temps_avec. */
+const TEST_TEMPS_MAX = 2400;
+const minutesTest = (v) => { const n = Math.round(Number(v)); return n >= 0 && n <= TEST_TEMPS_MAX ? n : null; };
+/* 15/12/2026 — VOTE pour le prochain outil : candidats réglables par l'administrateur général (t_reglage) ;
+   ceux-ci valent tant qu'il n'en a pas posé d'autres. */
+const TEST_VOTE_DEFAUT = [
+  { id: "moneta", nom: "MONETA", phrase: "Le clausier : retrouver et monter les clauses d'un acte." },
+  { id: "countdown", nom: "COUNTDOWN", phrase: "Le calcul des frais d'acte, poste par poste." },
+  { id: "consult", nom: "CONSULT", phrase: "Transformer un échange oral avec le client en consultation écrite." }
+];
+async function reglageTest(sql, cle, defaut) {
+  const r = await sql`SELECT valeur, le FROM carnet_test_reglage WHERE cle = ${cle}`;
+  return r.length ? { valeur: r[0].valeur, le: new Date(r[0].le).toISOString() } : { valeur: defaut, le: null };
 }
 async function testeur(sql, c) {
   const j = lireJetonPersonne(c.jeton);
@@ -400,15 +421,17 @@ function outilTesteur(t, outil, refus) {
 }
 function lignesTest(rows) {
   return rows.map((x) => ({ id: Number(x.id), genre: x.genre, outil: x.outil, nom_outil: TEST_OUTILS[x.outil] || x.outil, testeur: [x.prenom, x.nom].filter(Boolean).join(" "),
-    notes: x.notes || null, commentaires: x.commentaires || null, le: new Date(x.le).toISOString() }));
+    notes: x.notes || null, commentaires: x.commentaires || null, le: new Date(x.le).toISOString(),
+    traite_le: x.traite_le ? new Date(x.traite_le).toISOString() : null, reponse: x.reponse || null, photo: !!x.a_photo }));
 }
 async function resumeTest(sql, jours) {
   await preparerTest(sql);
   const n = Math.min(Math.max(parseInt(jours, 10) || 14, 1), 92);
-  const rows = await sql`SELECT t.*, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id
+  const rows = await sql`SELECT t.*, (ph.test_id IS NOT NULL) AS a_photo, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id
+    LEFT JOIN carnet_test_photo ph ON ph.test_id = t.id
     WHERE t.le > NOW() - make_interval(days => ${n}::int) ORDER BY t.outil, t.le`;
   const L = lignesTest(rows), parOutil = {};
-  for (const id of Object.keys(TEST_OUTILS)) parOutil[id] = { outil: TEST_OUTILS[id], niveau: TEST_NIVEAU[id] === "maitre" ? "Test Maître" : "FIDAL Test", ouvertures: 0, testeurs: [], retours: [], moyennes: {}, erreurs: [] };
+  for (const id of Object.keys(TEST_OUTILS)) parOutil[id] = { outil: TEST_OUTILS[id], niveau: TEST_NIVEAU[id] === "maitre" ? "Test Maître" : "FIDAL Test", ouvertures: 0, testeurs: [], retours: [], moyennes: {}, erreurs: [], temps: { reponses: 0, sans: 0, avec: 0, gagne: 0 } };
   for (const x of L) {
     const o = parOutil[x.outil]; if (!o) continue;
     if (x.genre === "ouverture") { o.ouvertures++; if (!o.testeurs.includes(x.testeur)) o.testeurs.push(x.testeur); }
@@ -418,13 +441,22 @@ async function resumeTest(sql, jours) {
       if (!e) { e = { message: m, nombre: 0, testeurs: [], derniere: x.le }; o.erreurs.push(e); }
       e.nombre++; if (!e.testeurs.includes(x.testeur)) e.testeurs.push(x.testeur); e.derniere = x.le;
     }
-    else o.retours.push({ testeur: x.testeur, le: x.le, notes: x.notes, commentaires: x.commentaires });
+    else if (x.genre === "retour") {
+      o.retours.push({ testeur: x.testeur, le: x.le, notes: x.notes, commentaires: x.commentaires, traite_le: x.traite_le, photo: x.photo });
+      const sans = x.notes && minutesTest(x.notes.temps_sans), avec = x.notes && minutesTest(x.notes.temps_avec);
+      if (sans != null) { o.temps.reponses++; o.temps.sans += sans; o.temps.avec += avec || 0; o.temps.gagne += Math.max(0, sans - (avec || 0)); }
+    }
   }
   for (const o of Object.values(parOutil)) for (const k of Object.keys(TEST_CRITERES)) {
     const v = o.retours.map((r) => Number(r.notes && r.notes[k])).filter((x) => x >= 1 && x <= 5);
     o.moyennes[k] = v.length ? Math.round((v.reduce((a, b) => a + b, 0) / v.length) * 10) / 10 : null;
   }
-  return { outil: "FIDAL Test", genere_le: new Date().toISOString(), periode_jours: n, criteres: TEST_CRITERES, commentaires: TEST_COMMENTAIRES, par_outil: Object.values(parOutil) };
+  const total = Object.values(parOutil).reduce((a, o) => ({ reponses: a.reponses + o.temps.reponses, gagne: a.gagne + o.temps.gagne }), { reponses: 0, gagne: 0 });
+  const cand = (await reglageTest(sql, "vote", TEST_VOTE_DEFAUT)).valeur;
+  const votes = await sql`SELECT choix, COUNT(*)::int AS n FROM carnet_test_vote GROUP BY choix`;
+  return { outil: "FIDAL Test", genere_le: new Date().toISOString(), periode_jours: n, criteres: TEST_CRITERES, commentaires: TEST_COMMENTAIRES, par_outil: Object.values(parOutil),
+    temps_gagne_minutes: total.gagne, temps_reponses: total.reponses,   // 15/12/2026 : temps gagné déclaré par les testeurs sur la période
+    vote: cand.map((c) => ({ nom: c.nom, voix: (votes.find((v) => v.choix === c.id) || {}).n || 0 })) };
 }
 
 // ---------- MESURE DE L'USAGE (14/12/2026, piste 4 du 13/12 retenue par JFD, priorité élevée) ----------
@@ -473,9 +505,14 @@ const actionsPersonnes = {
     const notes = {}, commentaires = {};
     for (const k of Object.keys(TEST_CRITERES)) { const v = Math.round(Number(c.notes && c.notes[k])); if (v >= 1 && v <= 5) notes[k] = v; }
     for (const k of Object.keys(TEST_COMMENTAIRES)) { const v = String((c.commentaires && c.commentaires[k]) || "").trim().slice(0, 2000); if (v) commentaires[k] = v; }
-    if (!Object.keys(notes).length && !Object.keys(commentaires).length) throw new Refus(400, "Donnez au moins une note ou un commentaire.");
-    await sql`INSERT INTO carnet_test (personne_id, genre, outil, notes, commentaires) VALUES (${t.id}, 'retour', ${outil}, ${JSON.stringify(notes)}::jsonb, ${JSON.stringify(commentaires)}::jsonb)`;
-    return { ok: true };
+    const sans = minutesTest(c.temps_sans), avec = minutesTest(c.temps_avec);
+    const photo = typeof c.photo === "string" && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(c.photo) && c.photo.length <= 900000 ? c.photo : null;
+    if (c.photo && !photo) throw new Refus(400, "Photo refusée (format ou taille) : réessayez avec une capture plus petite.");
+    if (!Object.keys(notes).length && !Object.keys(commentaires).length && sans == null && !photo) throw new Refus(400, "Donnez au moins une note ou un commentaire.");
+    if (sans != null) { notes.temps_sans = sans; if (avec != null) notes.temps_avec = avec; }
+    const r = await sql`INSERT INTO carnet_test (personne_id, genre, outil, notes, commentaires) VALUES (${t.id}, 'retour', ${outil}, ${JSON.stringify(notes)}::jsonb, ${JSON.stringify(commentaires)}::jsonb) RETURNING id`;
+    if (photo) await sql`INSERT INTO carnet_test_photo (test_id, donnees) VALUES (${r[0].id}, ${photo})`;
+    return { ok: true, id: Number(r[0].id) };
   },
   /* 13/12/2026 (JFD « ok » : erreurs notées automatiquement) — FIDAL Test : une erreur affichée par un outil à un
      testeur est inscrite au journal (genre « erreur », message dans commentaires.message, 300 caractères au plus).
@@ -494,9 +531,81 @@ const actionsPersonnes = {
   async t_journal(sql, c) {
     const t = await testeur(sql, c);
     const rows = t.admin
-      ? await sql`SELECT t.*, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id ORDER BY t.le DESC LIMIT 500`
-      : await sql`SELECT t.*, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id WHERE t.personne_id = ${t.id} AND t.genre = 'retour' ORDER BY t.le DESC LIMIT 200`;
+      ? await sql`SELECT t.*, (ph.test_id IS NOT NULL) AS a_photo, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id LEFT JOIN carnet_test_photo ph ON ph.test_id = t.id ORDER BY t.le DESC LIMIT 500`
+      : await sql`SELECT t.*, (ph.test_id IS NOT NULL) AS a_photo, p.prenom, p.nom FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id LEFT JOIN carnet_test_photo ph ON ph.test_id = t.id WHERE t.personne_id = ${t.id} AND t.genre = 'retour' ORDER BY t.le DESC LIMIT 200`;
     return { admin: t.admin, outils: TEST_OUTILS, niveaux: TEST_NIVEAU, criteres: TEST_CRITERES, commentaires: TEST_COMMENTAIRES, lignes: lignesTest(rows) };
+  },
+  /* 15/12/2026 (JFD « on code tout pour voir ce que ça donne ») — ajouts à FIDAL Test :
+     t_etat : ce que le testeur voit en arrivant (ses chiffres pour les badges, le défi de la semaine, le vote,
+              ses retours traités) ; t_photo : la capture jointe à un retour (son auteur ou l'administrateur général) ;
+     t_traiter : l'administrateur général marque un retour « fait », avec un mot de réponse ;
+     t_vote : un vote par testeur (modifiable) ; t_reglage : l'administrateur général pose le défi ou les candidats. */
+  async t_etat(sql, c) {
+    const t = await testeur(sql, c);
+    const ouv = await sql`SELECT outil, COUNT(*)::int AS n FROM carnet_test WHERE personne_id = ${t.id} AND genre = 'ouverture' GROUP BY outil`;
+    const ret = await sql`SELECT id, outil, notes, le, traite_le, reponse FROM carnet_test WHERE personne_id = ${t.id} AND genre = 'retour' ORDER BY le DESC LIMIT 200`;
+    const defi = (await reglageTest(sql, "defi", null));
+    const cand = (await reglageTest(sql, "vote", TEST_VOTE_DEFAUT)).valeur;
+    const mien = await sql`SELECT choix FROM carnet_test_vote WHERE personne_id = ${t.id}`;
+    const votes = await sql`SELECT choix, COUNT(*)::int AS n FROM carnet_test_vote GROUP BY choix`;
+    const gagne = ret.reduce((a, x) => { const s = x.notes && minutesTest(x.notes.temps_sans); return s == null ? a : a + Math.max(0, s - (minutesTest(x.notes.temps_avec) || 0)); }, 0);
+    let equipe = null;
+    if (t.admin) {
+      const tous = await sql`SELECT notes FROM carnet_test WHERE genre = 'retour' AND notes ? 'temps_sans'`;
+      equipe = tous.reduce((a, x) => a + Math.max(0, (minutesTest(x.notes.temps_sans) || 0) - (minutesTest(x.notes.temps_avec) || 0)), 0);
+    }
+    return { admin: t.admin, nom: t.nom,
+      ouvertures: Object.fromEntries(ouv.map((x) => [x.outil, x.n])),
+      retours: ret.map((x) => ({ id: Number(x.id), outil: x.outil, nom_outil: TEST_OUTILS[x.outil] || x.outil, le: new Date(x.le).toISOString(),
+        traite_le: x.traite_le ? new Date(x.traite_le).toISOString() : null, reponse: x.reponse || null })),
+      temps_gagne_minutes: gagne, temps_gagne_equipe: equipe,
+      defi: defi.valeur ? Object.assign({}, defi.valeur, { pose_le: defi.le }) : null,
+      vote: { candidats: cand, mon_choix: mien.length ? mien[0].choix : null, voix: Object.fromEntries(votes.map((v) => [v.choix, v.n])) } };
+  },
+  async t_photo(sql, c) {
+    const t = await testeur(sql, c), id = parseInt(c.id, 10);
+    const r = await sql`SELECT ph.donnees, t.personne_id FROM carnet_test_photo ph JOIN carnet_test t ON t.id = ph.test_id WHERE ph.test_id = ${id}`;
+    if (!r.length || (!t.admin && r[0].personne_id !== t.id)) throw new Refus(404, "Photo introuvable.");
+    return { photo: r[0].donnees };
+  },
+  async t_traiter(sql, c) {
+    const t = await testeur(sql, c);
+    if (!t.admin) throw new Refus(403, "Réservé à l'administrateur général.");
+    const id = parseInt(c.id, 10), annuler = !!c.annuler, reponse = String(c.reponse || "").trim().slice(0, 300);
+    const r = annuler
+      ? await sql`UPDATE carnet_test SET traite_le = NULL, reponse = NULL WHERE id = ${id} AND genre = 'retour' RETURNING id`
+      : await sql`UPDATE carnet_test SET traite_le = NOW(), reponse = ${reponse || null} WHERE id = ${id} AND genre = 'retour' RETURNING id`;
+    if (!r.length) throw new Refus(404, "Retour introuvable.");
+    return { ok: true };
+  },
+  async t_vote(sql, c) {
+    const t = await testeur(sql, c), choix = texte(c.choix, 30);
+    const cand = (await reglageTest(sql, "vote", TEST_VOTE_DEFAUT)).valeur;
+    if (!cand.some((x) => x.id === choix)) throw new Refus(400, "Choix inconnu.");
+    await sql`INSERT INTO carnet_test_vote (personne_id, choix) VALUES (${t.id}, ${choix})
+      ON CONFLICT (personne_id) DO UPDATE SET choix = EXCLUDED.choix, le = NOW()`;
+    return { ok: true };
+  },
+  async t_reglage(sql, c) {
+    const t = await testeur(sql, c);
+    if (!t.admin) throw new Refus(403, "Réservé à l'administrateur général.");
+    if (c.cle === "defi") {
+      const texteDefi = String(c.texte || "").trim().slice(0, 300), outil = TEST_OUTILS[c.outil] ? c.outil : null;
+      if (!texteDefi) { await sql`DELETE FROM carnet_test_reglage WHERE cle = 'defi'`; return { ok: true }; }
+      await sql`INSERT INTO carnet_test_reglage (cle, valeur) VALUES ('defi', ${JSON.stringify({ texte: texteDefi, outil })}::jsonb)
+        ON CONFLICT (cle) DO UPDATE SET valeur = EXCLUDED.valeur, le = NOW()`;
+      return { ok: true };
+    }
+    if (c.cle === "vote") {
+      const L = (Array.isArray(c.candidats) ? c.candidats : []).slice(0, 6).map((x) => ({
+        id: texte(x && x.nom, 30).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""), nom: texte(x && x.nom, 30), phrase: texte(x && x.phrase, 160) })).filter((x) => x.id && x.nom);
+      if (L.length < 2) throw new Refus(400, "Deux candidats au moins.");
+      await sql`INSERT INTO carnet_test_reglage (cle, valeur) VALUES ('vote', ${JSON.stringify(L)}::jsonb)
+        ON CONFLICT (cle) DO UPDATE SET valeur = EXCLUDED.valeur, le = NOW()`;
+      await sql`DELETE FROM carnet_test_vote`;   // nouveaux candidats : on revote
+      return { ok: true };
+    }
+    throw new Refus(400, "Réglage inconnu.");
   },
   async p_connexion(sql, c) {
     await preparerDouble(sql);
