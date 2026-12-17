@@ -472,6 +472,41 @@ async function preparerUsage(sql) {
   await sql`CREATE INDEX IF NOT EXISTS carnet_usage_le ON carnet_usage (le)`;
   _usagePret = true;
 }
+let _claudePret = false;
+async function preparerClaude(sql) {
+  if (_claudePret) return;
+  await sql`CREATE TABLE IF NOT EXISTS carnet_claude (jour DATE NOT NULL, empreinte TEXT NOT NULL, personne_id INTEGER, courriel_c TEXT,
+    nom TEXT, licence TEXT, conversation INTEGER, cowork INTEGER, code INTEGER, unifie INTEGER, periode TEXT,
+    le TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (jour, empreinte))`;
+  _claudePret = true;
+}
+// 17/12/2026 — consommation Claude : les huit derniers relevés, par membre (lecture pour le tableau de bord)
+async function lectureClaude(sql) {
+  await preparerClaude(sql);
+  const jours = (await sql`SELECT DISTINCT jour FROM carnet_claude ORDER BY jour DESC LIMIT 8`).map((x) => String(x.jour instanceof Date ? x.jour.toISOString().slice(0, 10) : x.jour).slice(0, 10)).reverse();
+  if (!jours.length) return { jours: [], dernier: null, periode: null, membres: [] };
+  const rows = await sql`SELECT c.*, to_char(c.jour, 'YYYY-MM-DD') AS j, p.prenom, p.nom AS pnom, p.initiales FROM carnet_claude c
+    LEFT JOIN carnet_personne p ON p.id = c.personne_id WHERE c.jour >= ${jours[0]} ORDER BY c.jour`;
+  const dernier = jours[jours.length - 1], par = new Map();
+  for (const x of rows) {
+    if (!par.has(x.empreinte)) par.set(x.empreinte, { serie: {}, ligne: null });
+    const e = par.get(x.empreinte);
+    const total = (x.conversation || 0) + (x.cowork || 0) + (x.code || 0);
+    e.serie[x.j] = total;
+    if (x.j === dernier) e.ligne = x;
+  }
+  const membres = [];
+  for (const e of par.values()) {
+    const x = e.ligne; if (!x) continue;
+    let courriel = ""; try { courriel = dechiffrer(x.courriel_c); } catch { courriel = ""; }
+    const nomCarnet = [x.prenom, x.pnom].filter(Boolean).join(" ");
+    const qui = String(x.initiales || "").replace(/-/g, "").toUpperCase()
+      || (nomCarnet ? nomCarnet.split(/[\s-]+/).map((w) => w[0]).join("").toUpperCase().slice(0, 4) : (courriel.split("@")[0] || "?").slice(0, 3).toUpperCase());
+    membres.push({ qui, nom: nomCarnet || x.nom || courriel.split("@")[0] || "?", email: courriel, carnet: !!x.personne_id, licence: x.licence,
+      conversation: x.conversation, cowork: x.cowork, code: x.code, unifie: x.unifie, serie: jours.map((j) => (j in e.serie ? e.serie[j] : null)) });
+  }
+  return { jours, dernier, periode: rows.length ? rows[rows.length - 1].periode : null, membres };
+}
 async function personneConnectee(sql, c) {
   const j = lireJetonPersonne(c.jeton);
   if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
@@ -490,6 +525,39 @@ const actionsPersonnes = {
     const deja = await sql`SELECT 1 FROM carnet_usage WHERE personne_id = ${id} AND outil = ${outil} AND le > NOW() - INTERVAL '2 minutes' LIMIT 1`;
     if (!deja.length) await sql`INSERT INTO carnet_usage (personne_id, outil, source) VALUES (${id}, ${outil}, ${source})`;
     return { ok: true };
+  },
+  /* 17/12/2026 (JFD : tableau de consommation Claude par utilisateur, selon la licence de chacun ; formule Team, donc
+     pas de clé d'analyse : « robot hebdomadaire ») — u_claude_import : le relevé lu chaque semaine dans l'Analytique de
+     claude.ai (Tous les membres : Conversation, Cowork, Sessions Code, Messages unifiés) et dans Membres (type de siège),
+     déposé par l'administrateur général depuis le tableau de bord. Une ligne par membre et par jour de relevé ;
+     le courriel est chiffré, rapproché des fiches CARNET par son empreinte. Réservé à l'administrateur général. */
+  async u_claude_import(sql, c) {
+    const id = await personneConnectee(sql, c);
+    if (!(await estAdminGeneral(sql, id))) throw new Refus(403, "Réservé à l'administrateur général.");
+    const r = c.releve || {};
+    const jour = /^\d{4}-\d{2}-\d{2}$/.test(String(r.jour || "")) ? String(r.jour) : new Date().toLocaleDateString("sv-SE", { timeZone: "Europe/Paris" });
+    const periode = texte(r.periode, 20) || "30j";
+    const membres = Array.isArray(r.membres) ? r.membres.slice(0, 500) : [];
+    if (!membres.length) throw new Refus(400, "Relevé vide : aucun membre.");
+    await preparerClaude(sql);
+    const nb = (v) => { if (v === null || v === undefined || v === "") return null; const n = parseInt(String(v).replace(/[\s\u202f\u00a0]/g, ""), 10); return Number.isFinite(n) && n >= 0 ? n : null; };
+    let n = 0, reconnus = 0; const ecartes = [];
+    for (const m of membres) {
+      const courriel = texte(m && m.email, 200).toLowerCase(), emp = empreinteCourriel(courriel);
+      if (!emp) { ecartes.push(texte(m && m.nom, 80) || "(sans courriel)"); continue; }
+      const lic = String((m && m.licence) || "").toLowerCase();
+      const licence = lic.startsWith("prem") ? "premium" : lic.startsWith("stand") ? "standard" : null;
+      const p = await sql`SELECT id FROM carnet_personne WHERE courriel_empreinte = ${emp} LIMIT 1`;
+      if (p.length) reconnus++;
+      await sql`INSERT INTO carnet_claude (jour, empreinte, personne_id, courriel_c, nom, licence, conversation, cowork, code, unifie, periode)
+        VALUES (${jour}, ${emp}, ${p.length ? p[0].id : null}, ${chiffrer(courriel)}, ${texte(m.nom, 80) || null}, ${licence},
+          ${nb(m.conversation)}, ${nb(m.cowork)}, ${nb(m.code)}, ${nb(m.unifie)}, ${periode})
+        ON CONFLICT (jour, empreinte) DO UPDATE SET personne_id = EXCLUDED.personne_id, courriel_c = EXCLUDED.courriel_c, nom = EXCLUDED.nom,
+          licence = EXCLUDED.licence, conversation = EXCLUDED.conversation, cowork = EXCLUDED.cowork, code = EXCLUDED.code,
+          unifie = EXCLUDED.unifie, periode = EXCLUDED.periode, le = NOW()`;
+      n++;
+    }
+    return { ok: true, jour, enregistres: n, reconnus, ecartes };
   },
   /* 17/12/2026 (JFD : « priorité du jour », « page à part ») — TABLEAU DE BORD D'UTILISATION, réservé à l'administrateur
      général : ouvertures des outils de FIDAL Apps, FIDAL Test et PHARE (carnet_usage), et, pour FIDAL Test, erreurs,
@@ -566,6 +634,7 @@ const actionsPersonnes = {
       .concat(fluxT.map((x) => ({ le: iso(x.le), genre: x.genre, outil: x.outil, source: "test", qui: ini(x), message: x.message || null })))
       .sort((a, b) => (a.le < b.le ? 1 : -1)).slice(0, 80);
     return {
+      claude: await lectureClaude(sql).catch((e) => { console.error("[carnet] lectureClaude", e); return { jours: [], dernier: null, periode: null, membres: [], erreur: true }; }),
       maintenant: new Date().toISOString(), depuis: iso(debut[0] && debut[0].le),
       total: tot[0], testeurs_actifs: (testeursActifs[0] || {}).n || 0,
       outils: outils.map((o) => ({ id: o.outil, j: o.j, s: o.s, m: o.m, t: o.t, personnes: o.personnes,
