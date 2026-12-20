@@ -502,7 +502,7 @@ async function lectureClaude(sql) {
     const nomCarnet = [x.prenom, x.pnom].filter(Boolean).join(" ");
     const qui = String(x.initiales || "").replace(/-/g, "").toUpperCase()
       || (nomCarnet ? nomCarnet.split(/[\s-]+/).map((w) => w[0]).join("").toUpperCase().slice(0, 4) : (courriel.split("@")[0] || "?").slice(0, 3).toUpperCase());
-    membres.push({ qui, nom: nomCarnet || x.nom || courriel.split("@")[0] || "?", email: courriel, carnet: !!x.personne_id, licence: x.licence,
+    membres.push({ qui, pid: x.personne_id || null, nom: nomCarnet || x.nom || courriel.split("@")[0] || "?", email: courriel, carnet: !!x.personne_id, licence: x.licence,
       conversation: x.conversation, cowork: x.cowork, code: x.code, unifie: x.unifie, serie: jours.map((j) => (j in e.serie ? e.serie[j] : null)) });
   }
   return { jours, dernier, periode: rows.length ? rows[rows.length - 1].periode : null, membres };
@@ -515,6 +515,42 @@ async function personneConnectee(sql, c) {
   return j.id;
 }
 
+/* 18/12/2026 (JFD, arbitrage du 17/12 au soir) — TEMPS D'UTILISATION MESURÉ, et non plus déclaré : tant qu'un outil est
+   ouvert ET visible à l'écran dans le lanceur, la page envoie un signal par minute (u_presence). Une ligne par personne,
+   outil et minute ; le cumul donne le temps d'utilisation par outil et par personne. Jamais le contenu d'un dossier. */
+let _presencePret = false;
+async function preparerPresence(sql) {
+  if (_presencePret) return;
+  await sql`CREATE TABLE IF NOT EXISTS carnet_presence (personne_id INTEGER NOT NULL, outil TEXT NOT NULL,
+    minute TIMESTAMPTZ NOT NULL, source TEXT NOT NULL DEFAULT 'lanceur', PRIMARY KEY (personne_id, outil, minute))`;
+  await sql`CREATE INDEX IF NOT EXISTS carnet_presence_minute ON carnet_presence (minute)`;
+  _presencePret = true;
+}
+// 18/12/2026 : personnes actives dont un profil allumé ouvre FIDAL Test ou Test Maître (alertes « testeur inactif », classement)
+async function testeursTous(sql) {
+  try {
+    const r = await sql`SELECT pp.personne_id, p.outils FROM carnet_profil_personne pp JOIN carnet_profil p ON p.id = pp.profil
+      JOIN carnet_personne x ON x.id = pp.personne_id WHERE x.actif`;
+    const ids = new Set();
+    for (const x of r) {
+      const o = typeof x.outils === "string" ? JSON.parse(x.outils || "[]") : (x.outils || []);
+      if (Array.isArray(o) && (o.includes("fidaltest") || o.includes("fidaltestmaitre"))) ids.add(x.personne_id);
+    }
+    return ids;
+  } catch (e) { console.error("[carnet] testeursTous", e); return new Set(); }
+}
+// 18/12/2026 : appels payants du mois par outil, lus dans MORNING (/api/couts) de serveur à serveur, avec la connexion de
+// l'administrateur ; MORNING muet ou lent → null (le tableau affiche « relevé indisponible »)
+async function coutsMorning(jeton) {
+  try {
+    const r = await fetch("https://connexion-omega.vercel.app/api/couts", { headers: { "X-Carnet-Jeton": String(jeton || "") }, signal: AbortSignal.timeout(9000) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return { erreur: d.erreur || ("MORNING : erreur " + r.status) };
+    return { mois: d.mois, total: d.total, estime_jour: d.estime_jour, total_avec_jour: d.total_avec_jour, facture_jusqu_au: d.facture_jusqu_au,
+      outils: (d.outils || []).map((o) => ({ outil: o.outil, cout: o.cout, estime_jour: o.estime_jour, jours_actifs: o.jours_actifs })) };
+  } catch (e) { return { erreur: "MORNING ne répond pas" }; }
+}
+
 const actionsPersonnes = {
   // mesure de l'usage : une ouverture d'outil (lanceur, FIDAL Test ou PHARE)
   async u_ouverture(sql, c) {
@@ -524,6 +560,16 @@ const actionsPersonnes = {
     await preparerUsage(sql);
     const deja = await sql`SELECT 1 FROM carnet_usage WHERE personne_id = ${id} AND outil = ${outil} AND le > NOW() - INTERVAL '2 minutes' LIMIT 1`;
     if (!deja.length) await sql`INSERT INTO carnet_usage (personne_id, outil, source) VALUES (${id}, ${outil}, ${source})`;
+    return { ok: true };
+  },
+  // 18/12/2026 — temps d'utilisation mesuré : un signal par minute tant que l'outil est ouvert et visible (voir preparerPresence)
+  async u_presence(sql, c) {
+    const id = await personneConnectee(sql, c), outil = texte(c.outil, 30).toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{1,29}$/.test(outil)) throw new Refus(400, "Outil inconnu.");
+    const source = USAGE_SOURCES.includes(c.source) ? c.source : "lanceur";
+    await preparerPresence(sql);
+    await sql`INSERT INTO carnet_presence (personne_id, outil, minute, source) VALUES (${id}, ${outil}, date_trunc('minute', NOW()), ${source})
+      ON CONFLICT DO NOTHING`;
     return { ok: true };
   },
   /* 17/12/2026 (JFD : tableau de consommation Claude par utilisateur, selon la licence de chacun ; formule Team, donc
@@ -560,96 +606,96 @@ const actionsPersonnes = {
     return { ok: true, jour, enregistres: n, reconnus, ecartes };
   },
   /* 17/12/2026 (JFD : « priorité du jour », « page à part ») — TABLEAU DE BORD D'UTILISATION, réservé à l'administrateur
-     général : ouvertures des outils de FIDAL Apps, FIDAL Test et PHARE (carnet_usage), et, pour FIDAL Test, erreurs,
-     retours, temps gagné et vote (carnet_test). Périodes : 24 heures, semaine en cours, mois en cours, depuis l'ouverture.
-     Rien n'est écrit ; jamais le contenu d'un dossier (le journal ne note que l'outil, la source et l'heure). */
+     général. 18/12/2026 (les 13 arbitrages du 17/12 au soir) : la page reçoit les comptes BRUTS par personne, outil et jour
+     (et par heure sur 48 heures) — ouvertures ET minutes d'utilisation mesurées — et calcule elle-même chaque période
+     (24 heures, semaine, mois, depuis l'ouverture) et l'écart avec la période précédente : chiffres, titres et courbes
+     suivent le bouton de période. S'y ajoutent : l'activité de la dernière heure comparée à l'habitude à cette heure-là
+     (vitesse du globe), les testeurs (alertes, classement), FIDAL Test (avis, erreurs ; temps gagné et vote RETIRÉS),
+     la consommation Claude par utilisateur et les appels payants du mois par outil (MORNING). Rien n'est écrit. */
   async u_tableau(sql, c) {
     const id = await personneConnectee(sql, c);
     if (!(await estAdminGeneral(sql, id))) throw new Refus(403, "Tableau de bord réservé à l'administrateur général.");
-    await preparerUsage(sql);
-    await preparerTest(sql);
+    await preparerUsage(sql); await preparerTest(sql); await preparerPresence(sql);
     const TZ = "Europe/Paris";
-    const [tot, outils, jours, heures, gens, fluxU, fluxT, err, errMsg, ret, testeursActifs, votes, debut] = await Promise.all([
-      sql`SELECT
-          COUNT(*) FILTER (WHERE le > NOW() - INTERVAL '24 hours')::int AS j,
-          COUNT(DISTINCT personne_id) FILTER (WHERE le > NOW() - INTERVAL '24 hours')::int AS pj,
-          COUNT(*) FILTER (WHERE le >= date_trunc('week', NOW() AT TIME ZONE ${TZ}) AT TIME ZONE ${TZ})::int AS s,
-          COUNT(DISTINCT personne_id) FILTER (WHERE le >= date_trunc('week', NOW() AT TIME ZONE ${TZ}) AT TIME ZONE ${TZ})::int AS ps,
-          COUNT(*) FILTER (WHERE le >= date_trunc('month', NOW() AT TIME ZONE ${TZ}) AT TIME ZONE ${TZ})::int AS m,
-          COUNT(DISTINCT personne_id) FILTER (WHERE le >= date_trunc('month', NOW() AT TIME ZONE ${TZ}) AT TIME ZONE ${TZ})::int AS pm,
-          COUNT(*)::int AS t, COUNT(DISTINCT personne_id)::int AS pt
-        FROM carnet_usage`,
-      sql`SELECT outil,
-          COUNT(*) FILTER (WHERE le > NOW() - INTERVAL '24 hours')::int AS j,
-          COUNT(*) FILTER (WHERE le >= date_trunc('week', NOW() AT TIME ZONE ${TZ}) AT TIME ZONE ${TZ})::int AS s,
-          COUNT(*) FILTER (WHERE le >= date_trunc('month', NOW() AT TIME ZONE ${TZ}) AT TIME ZONE ${TZ})::int AS m,
-          COUNT(*)::int AS t, COUNT(DISTINCT personne_id)::int AS personnes,
-          COUNT(*) FILTER (WHERE source = 'test')::int AS test, COUNT(*) FILTER (WHERE source = 'lanceur')::int AS lanceur,
-          COUNT(*) FILTER (WHERE source = 'phare')::int AS phare, max(le) AS dernier
-        FROM carnet_usage GROUP BY outil ORDER BY t DESC`,
-      sql`SELECT outil, to_char(le AT TIME ZONE ${TZ}, 'YYYY-MM-DD') AS jour, COUNT(*)::int AS n
-        FROM carnet_usage WHERE le > NOW() - INTERVAL '30 days' GROUP BY 1, 2`,
+    const [jours, heures, rythme, heure, fluxU, fluxT, err, errMsg, ret, debut, tid, couts] = await Promise.all([
+      sql`WITH u AS (SELECT personne_id AS p, outil AS o, to_char(le AT TIME ZONE ${TZ}, 'YYYY-MM-DD') AS j, COUNT(*)::int AS n
+            FROM carnet_usage WHERE le > NOW() - INTERVAL '400 days' GROUP BY 1, 2, 3),
+          m AS (SELECT personne_id AS p, outil AS o, to_char(minute AT TIME ZONE ${TZ}, 'YYYY-MM-DD') AS j, COUNT(*)::int AS mn
+            FROM carnet_presence WHERE minute > NOW() - INTERVAL '400 days' GROUP BY 1, 2, 3)
+        SELECT COALESCE(u.p, m.p) AS p, COALESCE(u.o, m.o) AS o, COALESCE(u.j, m.j) AS j, COALESCE(u.n, 0) AS n, COALESCE(m.mn, 0) AS mn
+        FROM u FULL JOIN m ON u.p = m.p AND u.o = m.o AND u.j = m.j`,
+      sql`WITH u AS (SELECT personne_id AS p, outil AS o, date_trunc('hour', le) AS h, COUNT(*)::int AS n
+            FROM carnet_usage WHERE le > NOW() - INTERVAL '49 hours' GROUP BY 1, 2, 3),
+          m AS (SELECT personne_id AS p, outil AS o, date_trunc('hour', minute) AS h, COUNT(*)::int AS mn
+            FROM carnet_presence WHERE minute > NOW() - INTERVAL '49 hours' GROUP BY 1, 2, 3)
+        SELECT COALESCE(u.p, m.p) AS p, COALESCE(u.o, m.o) AS o, COALESCE(u.h, m.h) AS h, COALESCE(u.n, 0) AS n, COALESCE(m.mn, 0) AS mn
+        FROM u FULL JOIN m ON u.p = m.p AND u.o = m.o AND u.h = m.h`,
       sql`SELECT EXTRACT(ISODOW FROM le AT TIME ZONE ${TZ})::int AS d, EXTRACT(HOUR FROM le AT TIME ZONE ${TZ})::int AS h, COUNT(*)::int AS n
         FROM carnet_usage WHERE le > NOW() - INTERVAL '30 days' GROUP BY 1, 2`,
-      sql`SELECT p.id, p.prenom, p.nom, p.initiales,
-          COUNT(*) FILTER (WHERE u.le > NOW() - INTERVAL '24 hours')::int AS j,
-          COUNT(*) FILTER (WHERE u.le >= date_trunc('week', NOW() AT TIME ZONE ${TZ}) AT TIME ZONE ${TZ})::int AS s,
-          COUNT(*) FILTER (WHERE u.le >= date_trunc('month', NOW() AT TIME ZONE ${TZ}) AT TIME ZONE ${TZ})::int AS m,
-          COUNT(*)::int AS t, array_agg(DISTINCT u.outil ORDER BY u.outil) AS outils, max(u.le) AS dernier
-        FROM carnet_usage u JOIN carnet_personne p ON p.id = u.personne_id
-        GROUP BY p.id, p.prenom, p.nom, p.initiales ORDER BY t DESC LIMIT 60`,
-      sql`SELECT u.le, u.outil, u.source, p.prenom, p.nom, p.initiales FROM carnet_usage u JOIN carnet_personne p ON p.id = u.personne_id
-        ORDER BY u.le DESC LIMIT 60`,
-      sql`SELECT t.le, t.outil, t.genre, t.commentaires->>'message' AS message, p.prenom, p.nom, p.initiales
-        FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id WHERE t.genre IN ('erreur', 'retour') ORDER BY t.le DESC LIMIT 30`,
+      sql`SELECT
+          (SELECT COUNT(*)::int FROM carnet_usage WHERE le > NOW() - INTERVAL '1 hour') AS n,
+          (SELECT COUNT(*)::int FROM carnet_presence WHERE minute > NOW() - INTERVAL '1 hour') AS mn,
+          (SELECT COUNT(*)::float / 28 FROM carnet_usage u, generate_series(1, 28) AS d
+            WHERE u.le > NOW() - d * INTERVAL '1 day' - INTERVAL '1 hour' AND u.le <= NOW() - d * INTERVAL '1 day') AS hab_n,
+          (SELECT COUNT(*)::float / 28 FROM carnet_presence x, generate_series(1, 28) AS d
+            WHERE x.minute > NOW() - d * INTERVAL '1 day' - INTERVAL '1 hour' AND x.minute <= NOW() - d * INTERVAL '1 day') AS hab_mn`,
+      sql`SELECT u.le, u.outil, u.source, u.personne_id AS p FROM carnet_usage u ORDER BY u.le DESC LIMIT 60`,
+      sql`SELECT t.le, t.outil, t.genre, t.commentaires->>'message' AS message, t.personne_id AS p
+        FROM carnet_test t WHERE t.genre IN ('erreur', 'retour') ORDER BY t.le DESC LIMIT 30`,
       sql`SELECT outil, COUNT(*)::int AS t, COUNT(*) FILTER (WHERE le > NOW() - INTERVAL '7 days')::int AS sept
         FROM carnet_test WHERE genre = 'erreur' GROUP BY outil`,
-      sql`SELECT t.le, t.outil, t.commentaires->>'message' AS message, p.initiales, p.prenom, p.nom
-        FROM carnet_test t JOIN carnet_personne p ON p.id = t.personne_id WHERE t.genre = 'erreur' ORDER BY t.le DESC LIMIT 8`,
+      sql`SELECT t.le, t.outil, t.commentaires->>'message' AS message, t.personne_id AS p
+        FROM carnet_test t WHERE t.genre = 'erreur' ORDER BY t.le DESC LIMIT 8`,
       sql`SELECT outil, notes, traite_le FROM carnet_test WHERE genre = 'retour'`,
-      sql`SELECT COUNT(DISTINCT personne_id)::int AS n FROM carnet_test WHERE le > NOW() - INTERVAL '7 days'`,
-      sql`SELECT choix, COUNT(*)::int AS n FROM carnet_test_vote GROUP BY choix`,
-      sql`SELECT min(le) AS le FROM carnet_usage`
+      sql`SELECT LEAST((SELECT min(le) FROM carnet_usage), (SELECT min(minute) FROM carnet_presence)) AS le`,
+      testeursTous(sql),
+      coutsMorning(c.jeton)
     ]);
+    // personnes citées (activité, journal, erreurs) + testeurs, avec leur dernière activité
+    const ids = new Set([...tid]);
+    for (const L of [jours, heures, fluxU, fluxT, errMsg]) for (const x of L) if (x.p) ids.add(Number(x.p));
+    const liste = [...ids];
+    const gens = liste.length ? await sql`SELECT p.id, p.prenom, p.nom, p.initiales, p.actif,
+        GREATEST((SELECT max(le) FROM carnet_usage u WHERE u.personne_id = p.id), (SELECT max(minute) FROM carnet_presence x WHERE x.personne_id = p.id)) AS dernier
+      FROM carnet_personne p WHERE p.id = ANY(${liste})` : [];
     const ini = (x) => String(x.initiales || "").replace(/-/g, "").toUpperCase()
       || ((String(x.prenom || "")[0] || "") + (String(x.nom || "")[0] || "")).toUpperCase() || "?";
     const iso = (d) => (d ? new Date(d).toISOString() : null);
-    // retours de FIDAL Test : nombre, non traités, notes moyennes par critère, temps gagné (minutes)
+    const nomDe = new Map(gens.map((g) => [Number(g.id), [g.prenom, g.nom].filter(Boolean).join(" ") || ini(g)]));
+    // avis de FIDAL Test : nombre, non traités, notes moyennes par critère (le temps gagné n'est plus compté)
     const parCrit = {}, retOutil = {};
-    let gagne = 0, nonTraites = 0;
+    let nonTraites = 0;
     for (const r of ret) {
       const n = r.notes || {};
       retOutil[r.outil] = (retOutil[r.outil] || 0) + 1;
       if (!r.traite_le) nonTraites++;
       for (const k of Object.keys(TEST_CRITERES)) { const v = Number(n[k]); if (v >= 1 && v <= 5) { (parCrit[k] = parCrit[k] || []).push(v); } }
-      const sans = minutesTest(n.temps_sans);
-      if (sans != null) gagne += Math.max(0, sans - (minutesTest(n.temps_avec) || 0));
     }
     const notes = Object.fromEntries(Object.entries(TEST_CRITERES).map(([k, lib]) => {
       const v = parCrit[k] || [];
       return [k, { libelle: lib, moyenne: v.length ? Math.round((v.reduce((a, b) => a + b, 0) / v.length) * 10) / 10 : null, n: v.length }];
     }));
-    const cand = (await reglageTest(sql, "vote", TEST_VOTE_DEFAUT)).valeur || [];
-    const flux = fluxU.map((x) => ({ le: iso(x.le), genre: "ouverture", outil: x.outil, source: x.source, qui: ini(x) }))
-      .concat(fluxT.map((x) => ({ le: iso(x.le), genre: x.genre, outil: x.outil, source: "test", qui: ini(x), message: x.message || null })))
+    // journal : nom et prénom (JFD, 17/12), le plus récent en tête
+    const flux = fluxU.map((x) => ({ le: iso(x.le), genre: "ouverture", outil: x.outil, source: x.source, p: x.p, nom: nomDe.get(Number(x.p)) || "?" }))
+      .concat(fluxT.map((x) => ({ le: iso(x.le), genre: x.genre, outil: x.outil, source: "test", p: x.p, nom: nomDe.get(Number(x.p)) || "?", message: x.message || null })))
       .sort((a, b) => (a.le < b.le ? 1 : -1)).slice(0, 80);
+    const h = heure[0] || {};
     return {
-      claude: await lectureClaude(sql).catch((e) => { console.error("[carnet] lectureClaude", e); return { jours: [], dernier: null, periode: null, membres: [], erreur: true }; }),
-      maintenant: new Date().toISOString(), depuis: iso(debut[0] && debut[0].le),
-      total: tot[0], testeurs_actifs: (testeursActifs[0] || {}).n || 0,
-      outils: outils.map((o) => ({ id: o.outil, j: o.j, s: o.s, m: o.m, t: o.t, personnes: o.personnes,
-        sources: { lanceur: o.lanceur, test: o.test, phare: o.phare }, dernier: iso(o.dernier),
-        test: !!TEST_OUTILS[o.outil], niveau: TEST_OUTILS[o.outil] ? (TEST_NIVEAU[o.outil] === "maitre" ? "maitre" : "test") : null,
-        erreurs: (err.find((e) => e.outil === o.outil) || {}).t || 0, retours: retOutil[o.outil] || 0 })),
-      jours, heures,
-      personnes: gens.map((g) => ({ qui: ini(g), nom: [g.prenom, g.nom].filter(Boolean).join(" "), j: g.j, s: g.s, m: g.m, t: g.t,
-        outils: g.outils, dernier: iso(g.dernier) })),
+      version: 2, maintenant: new Date().toISOString(), depuis: iso(debut[0] && debut[0].le),
+      personnes: gens.map((g) => ({ id: Number(g.id), qui: ini(g), nom: nomDe.get(Number(g.id)), actif: !!g.actif, testeur: tid.has(Number(g.id)), dernier: iso(g.dernier) })),
+      jours: jours.map((x) => ({ p: Number(x.p), o: x.o, j: x.j, n: x.n, mn: x.mn })),
+      heures: heures.map((x) => ({ p: Number(x.p), o: x.o, h: iso(x.h), n: x.n, mn: x.mn })),
+      rythme,
+      derniere_heure: { n: h.n || 0, mn: h.mn || 0, habitude_n: Math.round((h.hab_n || 0) * 100) / 100, habitude_mn: Math.round((h.hab_mn || 0) * 100) / 100 },
+      outils_test: Object.fromEntries(Object.keys(TEST_OUTILS).map((k) => [k, TEST_NIVEAU[k] === "maitre" ? "maitre" : "test"])),
       flux,
       test: {
-        outils: TEST_OUTILS, erreurs: err, dernieres_erreurs: errMsg.map((e) => ({ le: iso(e.le), outil: e.outil, message: e.message, qui: ini(e) })),
-        retours: ret.length, non_traites: nonTraites, notes, temps_gagne_minutes: gagne,
-        vote: cand.map((x) => ({ id: x.id || x.nom, nom: x.nom, voix: (votes.find((v) => v.choix === (x.id || x.nom)) || {}).n || 0 }))
-      }
+        outils: TEST_OUTILS, erreurs: err, retours_par_outil: retOutil,
+        dernieres_erreurs: errMsg.map((e) => ({ le: iso(e.le), outil: e.outil, message: e.message, nom: nomDe.get(Number(e.p)) || "?" })),
+        retours: ret.length, non_traites: nonTraites, notes
+      },
+      claude: await lectureClaude(sql).catch((e) => { console.error("[carnet] lectureClaude", e); return { jours: [], dernier: null, periode: null, membres: [], erreur: true }; }),
+      couts
     };
   },
   // FIDAL Test : ouverture d'un outil par un testeur (traçage au journal)
