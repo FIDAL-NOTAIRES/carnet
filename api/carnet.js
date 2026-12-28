@@ -17,7 +17,9 @@
 //   DATABASE_URL            chaîne Neon (rôle matrice_owner, projet neon-fuchsia-pillow)
 //   CARNET_MDP              mot de passe de l'administrateur (JFD seul)
 //   CARNET_CLE_CHIFFREMENT  clé AES-256 en base64 (32 octets) — copie de secours sur clé physique
-//   CARNET_SECRET           (facultatif) secret de signature des sessions ; à défaut, dérivé du mot de passe
+//   CARNET_SECRET           secret de signature des sessions (valeur aléatoire longue, posée le 28/12/2026) ; à défaut, dérivé du mot de passe
+//   CARNET_SECOURS_MDP      (facultatif) « 1 » rouvre, EN SECOURS, la connexion de l'administration par le mot de passe partagé CARNET_MDP
+//                           (fermée par défaut depuis le 28/12/2026 : l'administration s'ouvre par la connexion personnelle + code du téléphone)
 //   CARNET_ORIGINES         (facultatif) origines supplémentaires autorisées à connecter les personnes, séparées par des virgules
 // ============================================================
 
@@ -25,7 +27,8 @@ const { neon } = require("@neondatabase/serverless");
 const crypto = require("crypto");
 const { ronde } = require("../lib/ronde");
 
-const DUREE_SESSION_MS = 8 * 60 * 60 * 1000;
+// 28/12/2026 (JFD, vocal) : la session de l'écran d'administration ne tient plus qu'UNE HEURE (au lieu de huit)
+const DUREE_SESSION_MS = 60 * 60 * 1000;
 const CHAMPS_CHIFFRES = ["fonction", "service", "ligne2", "telephone", "portable", "courriel"];
 // 05/11 : couleurs de la charte proposées pour le nom dans la signature (défaut = bleu-vert du modèle de JFD)
 const COULEURS = ["#33838B", "#0F2238", "#657D96", "#E3CC7A", "#82AA98", "#FF982D", "#6DD5DC"];   // charte officielle sauf le jaune (05/11 soir)
@@ -64,6 +67,40 @@ const DUREE_LANCEUR_MS = 7 * 24 * 60 * 60 * 1000;
 const ORIGINE_LANCEUR = "https://fidal-apps.vercel.app";
 const MDP_LONGUEUR_MIN = 10;
 const ESSAIS_MAX = 5, BLOCAGE_MS = 15 * 60 * 1000;
+// 28/12/2026 (revue de sécurité, accord de JFD) — COMPTEUR D'ESSAIS : l'essai est RÉSERVÉ dans la base AVANT toute vérification, en une
+// seule requête (la base sérialise les écritures d'une même ligne). Des essais envoyés au même instant ne peuvent donc plus passer
+// à plus de ESSAIS_MAX : au-delà, la requête ne rend aucune ligne et l'essai est refusé sans que le mot de passe soit regardé.
+const finBlocage = () => new Date(Date.now() + BLOCAGE_MS).toISOString();
+async function reserverEssai(sql, personneId) {
+  const r = await sql`UPDATE carnet_compte SET echecs = COALESCE(echecs, 0) + 1 WHERE personne_id = ${personneId}
+    AND (bloque_jusqua IS NULL OR bloque_jusqua <= NOW()) AND COALESCE(echecs, 0) < ${ESSAIS_MAX} RETURNING echecs`;
+  if (r.length) return true;
+  await sql`UPDATE carnet_compte SET echecs = 0, bloque_jusqua = ${finBlocage()}::timestamptz WHERE personne_id = ${personneId}
+    AND COALESCE(echecs, 0) >= ${ESSAIS_MAX} AND (bloque_jusqua IS NULL OR bloque_jusqua <= NOW())`;
+  return false;
+}
+// essai manqué : au seuil, le compte est bloqué (l'essai est déjà compté par la réservation)
+async function echecEssai(sql, personneId) {
+  await sql`UPDATE carnet_compte SET echecs = 0, bloque_jusqua = ${finBlocage()}::timestamptz WHERE personne_id = ${personneId} AND COALESCE(echecs, 0) >= ${ESSAIS_MAX}`;
+}
+// l'essai n'était pas une erreur (mot de passe juste, code du téléphone à demander, accès fermé par la plage) : la réservation est rendue
+async function rendreEssai(sql, personneId) {
+  await sql`UPDATE carnet_compte SET echecs = GREATEST(COALESCE(echecs, 0) - 1, 0) WHERE personne_id = ${personneId}`;
+}
+// même garde pour la connexion de secours par le mot de passe partagé (une seule ligne, clé « admin_mdp »)
+let gardePrete = false;
+async function gardeReserver(sql, cle) {
+  if (!gardePrete) { await sql`CREATE TABLE IF NOT EXISTS carnet_garde (cle TEXT PRIMARY KEY, echecs INTEGER NOT NULL DEFAULT 0, bloque_jusqua TIMESTAMPTZ)`; gardePrete = true; }
+  const r = await sql`INSERT INTO carnet_garde (cle, echecs) VALUES (${cle}, 1)
+    ON CONFLICT (cle) DO UPDATE SET echecs = carnet_garde.echecs + 1
+    WHERE (carnet_garde.bloque_jusqua IS NULL OR carnet_garde.bloque_jusqua <= NOW()) AND carnet_garde.echecs < ${ESSAIS_MAX} RETURNING echecs`;
+  if (r.length) return true;
+  await sql`UPDATE carnet_garde SET echecs = 0, bloque_jusqua = ${finBlocage()}::timestamptz WHERE cle = ${cle}
+    AND echecs >= ${ESSAIS_MAX} AND (bloque_jusqua IS NULL OR bloque_jusqua <= NOW())`;
+  return false;
+}
+async function gardeEchec(sql, cle) { await sql`UPDATE carnet_garde SET echecs = 0, bloque_jusqua = ${finBlocage()}::timestamptz WHERE cle = ${cle} AND echecs >= ${ESSAIS_MAX}`; }
+async function gardeRaz(sql, cle) { await sql`UPDATE carnet_garde SET echecs = 0, bloque_jusqua = NULL WHERE cle = ${cle}`; }
 // 15/12/2026 (JFD : « on fait tout » sur PARTAGE) : PARTAGE AMIABLE se connecte par CARNET ; son adresse est inscrite ici,
 // en dur, pour ne pas avoir à recoller la valeur entière de la variable secrète CARNET_ORIGINES
 // 27/12/2026 (JFD) : DUMETZ, appli personnelle de JFD, se connecte par CARNET ; l'appli vérifie elle-même, côté serveur, que c'est lui
@@ -308,10 +345,11 @@ async function demanderUrgence(sql, k, pl, motif) {
 // Secret chiffré dans la base (même clé que les coordonnées). Un poste reconnu n'est pas redemandé pendant POSTE_JOURS jours ;
 // la réinitialisation du mot de passe ou de la double authentification le fait oublier. Huit codes de secours à usage unique.
 // Tant que la variable CARNET_DOUBLE_EXIGEE ne vaut pas « 1 », l'activation est proposée, pas imposée.
-// Choix de Claude, NON ARBITRÉS par JFD : 30 jours par poste, huit codes de secours, mise en vigueur par la variable,
+// Durée par poste : 7 jours (arbitrée par JFD le 28/12/2026). Choix de Claude, NON ARBITRÉS par JFD : huit codes de secours, mise en vigueur par la variable,
 // remise à zéro par l'administrateur seul, refus sur les écrans de connexion propres aux outils tant qu'ils ne savent pas
 // demander le code (la personne passe par PLATEFORME ou le lanceur).
-const POSTE_JOURS = 30, POSTE_MS = POSTE_JOURS * 24 * 60 * 60 * 1000;
+// 28/12/2026 (JFD, vocal : « ça fait beaucoup, 30 ») : un poste reconnu ne l'est plus que SEPT jours (au lieu de trente)
+const POSTE_JOURS = 7, POSTE_MS = POSTE_JOURS * 24 * 60 * 60 * 1000;
 const doubleExigee = () => String(process.env.CARNET_DOUBLE_EXIGEE || "") === "1";
 let colonnesDouble = false;
 // 01/12/2026 : le rôle de connexion de CARNET n'est pas propriétaire de carnet_compte, donc ALTER TABLE est refusé
@@ -361,6 +399,19 @@ function posteValide(jeton, k) {
   return att.length === m[3].length && crypto.timingSafeEqual(Buffer.from(att), Buffer.from(m[3]));
 }
 const etatDouble = (k) => ({ actif: !!(k && k.totp_actif), exigee: doubleExigee() });
+// 28/12/2026 (revue de sécurité, constat 4 ; JFD : « OK », le code du téléphone devient obligatoire pour tous) — quand la variable
+// CARNET_DOUBLE_EXIGEE vaut « 1 », un compte qui n'a PAS inscrit son téléphone se connecte encore (il en a besoin pour s'inscrire),
+// mais le SERVEUR ne lui ouvre plus aucun outil : ses accès sont rendus vides, comme pour un mot de passe provisoire, jusqu'à
+// l'inscription. Jusqu'ici la règle n'était qu'affichée ; la page seule la faisait respecter.
+const RECENT_MS = 15 * 60 * 1000;
+async function exigerRecent(sql, j, k, mdp) {
+  if (j.emis > Date.now() - RECENT_MS) return;
+  if (!mdp) throw new Refus(401, "Par sécurité, reconnectez-vous : l'inscription du téléphone se fait dans le quart d'heure qui suit la connexion.");
+  if (!(await reserverEssai(sql, j.id))) throw new Refus(429, "Trop d'essais : réessayez dans 15 minutes.");
+  if (!mdpEgal(String(mdp), k.sel, k.empreinte)) { await echecEssai(sql, j.id); await attendre(600); throw new Refus(401, "Mot de passe incorrect."); }
+  await rendreEssai(sql, j.id);
+}
+const doubleManque = (k) => doubleExigee() && !(k && k.totp_actif);
 
 
 // actions ouvertes aux personnes (sans session d'administrateur)
@@ -827,15 +878,14 @@ const actionsPersonnes = {
       const min = Math.ceil((new Date(k.bloque_jusqua).getTime() - Date.now()) / 60000);
       throw new Refus(429, `Trop d'essais : réessayez dans ${min} minute${min > 1 ? "s" : ""}.`);
     }
-    if (!mdpEgal(mdp, k.sel, k.empreinte)) {
-      const echecs = (k.echecs || 0) + 1;
-      if (echecs >= ESSAIS_MAX) await sql`UPDATE carnet_compte SET echecs = 0, bloque_jusqua = ${new Date(Date.now() + BLOCAGE_MS).toISOString()}::timestamptz WHERE personne_id = ${k.personne_id}`;
-      else await sql`UPDATE carnet_compte SET echecs = ${echecs}::int WHERE personne_id = ${k.personne_id}`;
-      return refus();
-    }
-    if (!k.actif) return refus();
-    if (k.provisoire && k.expire_le && new Date(k.expire_le).getTime() < Date.now())
+    // 28/12/2026 : l'essai est réservé avant de regarder le mot de passe (voir reserverEssai)
+    if (!(await reserverEssai(sql, k.personne_id))) throw new Refus(429, "Trop d'essais : réessayez dans 15 minutes.");
+    if (!mdpEgal(mdp, k.sel, k.empreinte)) { await echecEssai(sql, k.personne_id); return refus(); }
+    if (!k.actif) { await echecEssai(sql, k.personne_id); return refus(); }
+    if (k.provisoire && k.expire_le && new Date(k.expire_le).getTime() < Date.now()) {
+      await rendreEssai(sql, k.personne_id);
       throw new Refus(401, "Ce mot de passe provisoire a expiré : demandez-en un nouveau.");
+    }
     // 30/11/2026 — double authentification : poste reconnu, ou code du téléphone, ou code de secours
     let poste = null;
     if (k.totp_actif) {
@@ -851,16 +901,13 @@ const actionsPersonnes = {
           if (reste.length < liste.length) { ok = true; await sql`UPDATE carnet_compte SET secours = ${JSON.stringify(reste)}::jsonb WHERE personne_id = ${k.personne_id}`;
             await journaliser(sql, k.personne_id, nomComplet(k), "code de secours utilisé", `${reste.length} restant(s)`, "personne"); }
         }
-        if (!ok) {
-          const echecs = (k.echecs || 0) + 1;
-          if (echecs >= ESSAIS_MAX) await sql`UPDATE carnet_compte SET echecs = 0, bloque_jusqua = ${new Date(Date.now() + BLOCAGE_MS).toISOString()}::timestamptz WHERE personne_id = ${k.personne_id}`;
-          else await sql`UPDATE carnet_compte SET echecs = ${echecs}::int WHERE personne_id = ${k.personne_id}`;
-          await attendre(600); throw new Refus(401, "Code incorrect.");
-        }
+        if (!ok) { await echecEssai(sql, k.personne_id); await attendre(600); throw new Refus(401, "Code incorrect."); }
         poste = creerPoste(k);
-      } else if (c.deux_facteurs === true) return { code_demande: true };
-      else throw new Refus(401, "Votre compte demande le code de votre téléphone : connectez-vous par PLATEFORME ou par le lanceur FIDAL Apps.");
+      } else if (c.deux_facteurs === true) { await rendreEssai(sql, k.personne_id); return { code_demande: true }; }
+      else { await rendreEssai(sql, k.personne_id); throw new Refus(401, "Votre compte demande le code de votre téléphone : connectez-vous par PLATEFORME ou par le lanceur FIDAL Apps."); }
     }
+    // mot de passe et code vérifiés : la suite (plage d'accès) n'est plus un essai manqué
+    await rendreEssai(sql, k.personne_id);
     // 08/12/2026 : plage d'accès de 8 h à 19 h, jours ouvrés (le mot de passe et le code sont vérifiés avant d'en rien dire)
     const pl = plage();
     const libre = await libreDePlage(sql, k.personne_id);   // lot 10
@@ -875,7 +922,7 @@ const actionsPersonnes = {
     const plageFin = libre ? null : finAcces(plage(), await urgenceEnCours(sql, k.personne_id));   // lot 10
     return { jeton: j.jeton, expire: j.expire, provisoire: !!k.provisoire, poste, double: etatDouble(k), personne: { prenom: k.prenom, nom: k.nom }, contact: await contactAdmin(sql),
       plage: { libre, fin: plageFin, urgence: !libre && !plage().ouvert },
-      acces: k.provisoire ? {} : await accesDe(sql, k.personne_id), actes_taxes: k.provisoire ? false : await actesTaxesDe(sql, k.personne_id) };
+      acces: (k.provisoire || doubleManque(k)) ? {} : await accesDe(sql, k.personne_id), actes_taxes: (k.provisoire || doubleManque(k)) ? false : await actesTaxesDe(sql, k.personne_id) };
   },
 
   // remplacement du mot de passe par la personne elle-même (obligatoire tant qu'il est provisoire)
@@ -885,7 +932,10 @@ const actionsPersonnes = {
     const ancien = String(c.ancien || ""), nouveau = String(c.nouveau || "");
     const r = await sql`SELECT c.*, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
     if (!r.length || !r[0].actif || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
-    if (!mdpEgal(ancien, r[0].sel, r[0].empreinte)) { await attendre(600); throw new Refus(400, "Le mot de passe actuel est incorrect."); }
+    // 28/12/2026 (revue de sécurité, constat 5) : les essais de l'ancien mot de passe sont comptés comme ceux de la connexion
+    if (!(await reserverEssai(sql, j.id))) throw new Refus(429, "Trop d'essais : réessayez dans 15 minutes.");
+    if (!mdpEgal(ancien, r[0].sel, r[0].empreinte)) { await echecEssai(sql, j.id); await attendre(600); throw new Refus(400, "Le mot de passe actuel est incorrect."); }
+    await rendreEssai(sql, j.id);
     if (nouveau.length < MDP_LONGUEUR_MIN) throw new Refus(400, `Le nouveau mot de passe doit compter au moins ${MDP_LONGUEUR_MIN} caractères.`);
     if (nouveau.length > 200) throw new Refus(400, "Le nouveau mot de passe est trop long.");
     if (nouveau === ancien) throw new Refus(400, "Le nouveau mot de passe doit être différent de l'ancien.");
@@ -920,12 +970,12 @@ const actionsPersonnes = {
     if (admin) { try { urgences = (await sql`SELECT u.id, u.motif, u.demande_le, p.prenom, p.nom FROM carnet_urgence u JOIN carnet_personne p ON p.id = u.personne_id
         WHERE u.statut = 'attente' AND u.demande_le > NOW() - INTERVAL '12 hours' ORDER BY u.demande_le`).map((x) => ({ id: Number(x.id), personne: [x.prenom, x.nom].filter(Boolean).join(" "), motif: x.motif || "", le: new Date(x.demande_le).toISOString() })); }
       catch { urgences = undefined; } }
-    return { provisoire: !!r[0].provisoire, personne: { prenom: r[0].prenom, nom: r[0].nom }, double: etatDouble(r[0]), contact: await contactAdmin(sql), acces: r[0].provisoire ? {} : await accesDe(sql, j.id), urgences,
-      actes_taxes: r[0].provisoire ? false : await actesTaxesDe(sql, j.id),
+    return { provisoire: !!r[0].provisoire, personne: { prenom: r[0].prenom, nom: r[0].nom }, double: etatDouble(r[0]), contact: await contactAdmin(sql), acces: (r[0].provisoire || doubleManque(r[0])) ? {} : await accesDe(sql, j.id), urgences,
+      actes_taxes: (r[0].provisoire || doubleManque(r[0])) ? false : await actesTaxesDe(sql, j.id),
       plage: { libre, fin: plageFin, urgence: enUrgence },   // lot 10 : l'outil prévient avant la fin
       // 08/12/2026 (arbitrage de JFD du 04/12, COMMENTE) : les outils reconnaissent l'administrateur général par sa connexion,
       // et non plus par un mot de passe à part
-      admin_general: r[0].provisoire ? false : await adminGeneralDe(sql, j.id) };
+      admin_general: (r[0].provisoire || doubleManque(r[0])) ? false : await adminGeneralDe(sql, j.id) };
   },
 
   // 08/12/2026 — l'administrateur général accorde ou refuse un accès d'urgence ; lot 10 : accordé jusqu'à minuit (heure de Paris)
@@ -945,13 +995,17 @@ const actionsPersonnes = {
   },
 
   // 30/11/2026 — inscription à la double authentification : 1) secret proposé (non actif), 2) validé par un premier code
+  // 28/12/2026 (revue de sécurité, constat 5 ; JFD : « OK ») : une connexion restée ouverte ne suffit plus pour accrocher un
+  // téléphone à un compte. Il faut s'être connecté dans le quart d'heure (le mot de passe vient d'être tapé), ou redonner le mot
+  // de passe (champ « mdp », essais comptés). Voir exigerRecent.
   async p_double_init(sql, c) {
     await preparerDouble(sql);
     const j = lireJetonPersonne(c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
-    const r = await sql`SELECT c.identifiant, c.totp_actif, c.provisoire, c.mdp_le, p.prenom, p.nom FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
+    const r = await sql`SELECT c.identifiant, c.totp_actif, c.provisoire, c.mdp_le, c.sel, c.empreinte, p.prenom, p.nom FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
     if (!r.length || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     if (r[0].provisoire) throw new Refus(400, "Choisissez d'abord votre mot de passe.");
     if (r[0].totp_actif) throw new Refus(400, "La double authentification est déjà active sur votre compte.");
+    await exigerRecent(sql, j, r[0], c.mdp);
     const secret = base32(crypto.randomBytes(20));
     await sql`UPDATE carnet_compte SET totp_c = ${chiffrer(secret)} WHERE personne_id = ${j.id}`;
     const libelle = encodeURIComponent("FIDAL Notaires:" + r[0].identifiant);
@@ -963,6 +1017,7 @@ const actionsPersonnes = {
     const r = await sql`SELECT c.*, p.prenom, p.nom FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
     if (!r.length || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     const k = r[0]; if (k.totp_actif) throw new Refus(400, "La double authentification est déjà active sur votre compte.");
+    await exigerRecent(sql, j, k, c.mdp);
     const secret = dechiffrer(k.totp_c); if (!secret) throw new Refus(400, "Recommencez l'inscription.");
     const pas = verifierCode(secret, c.code, 0);
     if (!pas) { await attendre(500); throw new Refus(400, "Code incorrect : vérifiez l'heure du téléphone, puis saisissez le code affiché."); }
@@ -981,6 +1036,46 @@ const actionsPersonnes = {
     return { ok: true, contact: await contactAdmin(sql) };
   },
 };
+
+// ---------- CONNEXION DE L'ADMINISTRATION (28/12/2026, revue de sécurité, accord de JFD) ----------
+// L'écran d'administration ne s'ouvre plus par le mot de passe partagé, mais par la connexion PERSONNELLE d'un administrateur
+// général : identifiant, mot de passe, puis code du téléphone, demandé À CHAQUE FOIS (le poste reconnu ne dispense pas ici).
+// Mêmes compteur d'essais et blocage que la connexion des personnes. Sans téléphone inscrit, l'administration reste fermée.
+// La réponse est la même pour un mot de passe faux et pour une personne qui n'est pas administrateur général.
+async function connexionAdmin(sql, c) {
+  await preparerDouble(sql);
+  const identifiant = texte(c.identifiant, 120).toLowerCase(), mdp = String(c.mdp || ""), brut = String(c.code || "").trim();
+  const refus = async () => { await attendre(600); throw new Refus(401, "Identifiant ou mot de passe incorrect."); };
+  if (!identifiant || !mdp) return refus();
+  const r = await sql`SELECT c.*, p.prenom, p.nom, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.identifiant = ${identifiant}`;
+  if (!r.length) { hacherMdp(mdp, "inconnu"); return refus(); }
+  const k = r[0], pid = k.personne_id;
+  if (k.bloque_jusqua && new Date(k.bloque_jusqua).getTime() > Date.now()) {
+    const min = Math.ceil((new Date(k.bloque_jusqua).getTime() - Date.now()) / 60000);
+    throw new Refus(429, `Trop d'essais : réessayez dans ${min} minute${min > 1 ? "s" : ""}.`);
+  }
+  if (!(await reserverEssai(sql, pid))) throw new Refus(429, "Trop d'essais : réessayez dans 15 minutes.");
+  if (!mdpEgal(mdp, k.sel, k.empreinte) || !k.actif || k.provisoire || !(await estAdminGeneral(sql, pid))) { await echecEssai(sql, pid); return refus(); }
+  if (!k.totp_actif) {
+    await rendreEssai(sql, pid);
+    throw new Refus(403, "L'administration demande le code de votre téléphone : inscrivez d'abord votre téléphone depuis PLATEFORME, puis revenez ici.");
+  }
+  if (!brut) { await rendreEssai(sql, pid); return { code_demande: true }; }
+  const secret = dechiffrer(k.totp_c);
+  let ok = false;
+  const pas = secret ? verifierCode(secret, brut, k.totp_pas) : 0;
+  if (pas) { ok = true; await sql`UPDATE carnet_compte SET totp_pas = ${pas} WHERE personne_id = ${pid}`; }
+  else {
+    const liste = Array.isArray(k.secours) ? k.secours : (typeof k.secours === "string" ? JSON.parse(k.secours) : []);
+    const e = empreinteSecours(brut), reste = liste.filter((x) => x !== e);
+    if (reste.length < liste.length) { ok = true; await sql`UPDATE carnet_compte SET secours = ${JSON.stringify(reste)}::jsonb WHERE personne_id = ${pid}`;
+      await journaliser(sql, pid, nomComplet(k), "code de secours utilisé", `${reste.length} restant(s)`, "personne"); }
+  }
+  if (!ok) { await echecEssai(sql, pid); await attendre(600); throw new Refus(401, "Code incorrect."); }
+  await sql`UPDATE carnet_compte SET echecs = 0, bloque_jusqua = NULL, derniere_connexion = NOW() WHERE personne_id = ${pid}`;
+  await journaliser(sql, pid, nomComplet(k), "connexion à l'administration", null, "personne");
+  return { jeton: creerJeton(), personne: { prenom: k.prenom, nom: k.nom } };
+}
 
 // ---------- chiffrement des coordonnées (AES-256-GCM) ----------
 function cleChiffrement() {
@@ -1392,7 +1487,8 @@ module.exports = async (req, res) => {
   const corps = lireCorps(req);
   const action = texte(corps.action, 40);
 
-  if (action === "etat") return fin(200, { pret: !manque.length && cleOk, manque, cle_invalide: !cleOk });
+  const secoursOuvert = String(process.env.CARNET_SECOURS_MDP || "") === "1";
+  if (action === "etat") return fin(200, { pret: !manque.length && cleOk, manque, cle_invalide: !cleOk, secours: secoursOuvert });
   if (manque.length) return fin(500, { erreur: "Variables absentes sur Vercel : " + manque.join(", ") });
   if (!cleOk) return fin(500, { erreur: "CARNET_CLE_CHIFFREMENT invalide : il faut 32 octets en base64." });
 
@@ -1405,12 +1501,31 @@ module.exports = async (req, res) => {
     }
   }
 
-  if (action === "connexion") {
-    if (!egalSur(String(corps.mdp || ""), process.env.CARNET_MDP)) {
-      await new Promise((x) => setTimeout(x, 800));
-      return fin(401, { erreur: "Mot de passe incorrect." });
+  // 28/12/2026 — l'administration s'ouvre par la connexion personnelle d'un administrateur général + code du téléphone
+  if (action === "connexion_admin") {
+    try { return fin(200, await connexionAdmin(neon(process.env.DATABASE_URL), corps)); }
+    catch (e) {
+      if (e instanceof Refus) return fin(e.code, Object.assign({ erreur: e.message }, e.extra || {}));
+      console.error("[carnet] connexion_admin", e);
+      return fin(500, { erreur: "Erreur serveur" });
     }
-    return fin(200, { jeton: creerJeton() });
+  }
+  // connexion par le mot de passe partagé : FERMÉE par défaut ; rouverte en secours par la variable CARNET_SECOURS_MDP=1,
+  // avec le même blocage (cinq essais, quinze minutes) et une ligne au journal
+  if (action === "connexion") {
+    if (!secoursOuvert) return fin(403, { erreur: "La connexion par mot de passe partagé est fermée : connectez-vous avec votre identifiant, votre mot de passe et le code de votre téléphone." });
+    try {
+      const sql = neon(process.env.DATABASE_URL);
+      if (!(await gardeReserver(sql, "admin_mdp"))) return fin(429, { erreur: "Trop d'essais : réessayez dans 15 minutes." });
+      if (!egalSur(String(corps.mdp || ""), process.env.CARNET_MDP)) {
+        await gardeEchec(sql, "admin_mdp");
+        await new Promise((x) => setTimeout(x, 800));
+        return fin(401, { erreur: "Mot de passe incorrect." });
+      }
+      await gardeRaz(sql, "admin_mdp");
+      await journaliser(sql, null, "Administrateur", "connexion de SECOURS à l'administration par le mot de passe partagé", null, "ecran");
+      return fin(200, { jeton: creerJeton() });
+    } catch (e) { console.error("[carnet] connexion de secours", e); return fin(500, { erreur: "Erreur serveur" }); }
   }
 
   const auth = String(req.headers["authorization"] || "");
