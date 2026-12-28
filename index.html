@@ -142,10 +142,29 @@ table.acces td.prof{text-align:center;padding:4px 8px}
 .choix-mod select{width:150px;padding:4px 6px}
 @media print{header,.sig .btn,.carte .btn{display:none}body{background:#fff}main{max-width:none;padding:0}details.n1{border:0;break-inside:auto}.sig{break-inside:avoid}}
 @media (max-width:700px){.choix-mod{columns:1}.grille,.deux{grid-template-columns:1fr}header nav{margin-left:0}}
+
+/* 28/12/2026 — HABILLAGE AU FORMAT VITIS (demande JFD du 10/12, ordre validé le 28/12) : bandeau-carte FIDAL / NOTAIRES,
+   comme MARTEAU et FUSION. STYLE SEUL : aucun script touché. */
+:root{--h-encre:#1B1F24;--h-or:#D4AF6A;--h-grisbleu:#5C6670;--h-filet:#DADFE4}
+body>header{margin:14px 16px 14px;background:#fff;color:var(--h-encre);border:1px solid var(--h-filet);border-bottom:3px solid var(--nuit);border-radius:14px;padding:12px 24px;gap:16px}
+body>header .marque{display:flex;align-items:baseline;gap:7px;white-space:nowrap}
+body>header .marque .fidal{font:400 23px/1 Georgia,"Times New Roman",serif;letter-spacing:1px;color:var(--h-encre)}
+body>header .marque .oblique{font:300 29px/1 Georgia,serif;color:var(--h-or);transform:translateY(2px)}
+body>header .marque .notaires{font:500 10.5px/1 "Segoe UI",system-ui,sans-serif;letter-spacing:2.4px;color:var(--h-encre)}
+body>header h1{margin:0;font:400 29px/1.05 Georgia,"Times New Roman",serif;letter-spacing:1px;color:var(--h-encre);padding-left:22px;border-left:1px solid var(--h-filet)}
+body>header small{opacity:1;color:var(--h-grisbleu);font:500 11px/1.3 "Segoe UI",system-ui,sans-serif;letter-spacing:2.4px;text-transform:uppercase}
+@media (max-width:700px){body>header{margin:8px;padding:12px 14px;gap:10px}body>header .marque{width:100%}body>header h1{padding-left:0;border-left:0;font-size:24px}body>header small{letter-spacing:1.4px}}
+body>header nav button{border-color:var(--h-filet);color:var(--nuit);border-radius:10px}
+body>header nav button:hover{background:#EEF6F7;border-color:var(--canard);color:var(--canard)}
+body>header nav button[aria-pressed="true"]{background:var(--nuit);border-color:var(--nuit);color:#fff}
+body>header nav #deconnexion{color:var(--h-grisbleu)}
+body>header nav[hidden]{display:none}  /* 28/12/2026 : le menu ne s'affiche plus sur l'écran de connexion */
+@media (min-width:1132px){body>header{max-width:1100px;margin-left:auto;margin-right:auto}}
 </style>
 </head>
 <body>
 <header>
+  <div class="marque" aria-label="FIDAL Notaires"><span class="fidal">FIDAL</span><span class="oblique">/</span><span class="notaires">NOTAIRES</span></div>
   <h1>CARNET</h1><small>Annuaire des associés et collaborateurs · FIDAL Notaires</small>
   <nav id="menu" hidden>
     <button type="button" data-vue="annuaire" aria-pressed="true">Annuaire</button>
@@ -176,7 +195,7 @@ function api(action, corps) {
   return fetch('/api/carnet', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, JETON ? { Authorization: 'Bearer ' + JETON } : {}),
     body: JSON.stringify(Object.assign({ action: action }, corps || {})) })
     .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) {
-      if (r.status === 401 && action !== 'connexion') { JETON = ''; sessionStorage.removeItem('carnet_jeton'); ecranConnexion('Session expirée, reconnectez-vous.'); throw new Error('session'); }
+      if (r.status === 401 && action !== 'connexion' && action !== 'connexion_admin') { JETON = ''; sessionStorage.removeItem('carnet_jeton'); ecranConnexion('Session expirée, reconnectez-vous.'); throw new Error('session'); }
       if (!r.ok) throw new Error(d.erreur || ('Erreur ' + r.status));
       return d;
     }); });
@@ -196,6 +215,7 @@ function civiliteDe(prenom) {
 function demarrer() {
   api('etat').then(function (e) {
     if (!e.pret) return ecranConfiguration(e);
+    SECOURS = !!e.secours;
     if (!JETON) return ecranConnexion();
     document.getElementById('menu').hidden = false;
     charger();
@@ -211,18 +231,41 @@ function ecranConfiguration(e) {
       '<p class="cle-affichee">' + h(cle) + '</p>' : '') +
     '<p class="info">Rechargez cette page après avoir enregistré les variables et redéployé le projet.</p></div>';
 }
+/* 28/12/2026 (revue de sécurité, accord de JFD) — l'administration s'ouvre par la connexion PERSONNELLE d'un administrateur général :
+   identifiant, mot de passe, puis code du téléphone, demandé à chaque fois. Le mot de passe partagé n'apparaît plus, sauf si la
+   connexion de secours a été rouverte sur Vercel (variable CARNET_SECOURS_MDP). */
+var SECOURS = false;
 function ecranConnexion(msg) {
   document.getElementById('menu').hidden = true;
-  zone.innerHTML = '<div class="carte" style="max-width:420px;margin:40px auto"><h2>Connexion</h2>' +
-    '<form id="fConnexion"><label for="mdp">Mot de passe administrateur</label><input type="password" id="mdp" autocomplete="current-password" style="width:100%">' +
-    '<p class="erreur" id="eConnexion">' + h(msg || '') + '</p><div class="actions"><button class="btn" type="submit">Se connecter</button></div></form></div>';
-  document.getElementById('mdp').focus();
+  zone.innerHTML = '<div class="carte" style="max-width:420px;margin:40px auto"><h2>Connexion à l’administration</h2>' +
+    '<p class="info" style="margin:0 0 12px">Réservée à l’administrateur général : votre identifiant, votre mot de passe, puis le code de votre téléphone.</p>' +
+    '<form id="fConnexion" autocomplete="on">' +
+    '<div id="etape1"><label for="ident">Identifiant</label><input type="text" id="ident" autocomplete="username" autocapitalize="none" spellcheck="false" style="width:100%">' +
+    '<label for="mdp" style="margin-top:10px">Mot de passe</label><input type="password" id="mdp" autocomplete="current-password" style="width:100%"></div>' +
+    '<div id="etape2" hidden><label for="code">Code du téléphone (six chiffres) ou code de secours</label><input type="text" id="code" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" style="width:100%"></div>' +
+    '<p class="erreur" id="eConnexion" role="alert">' + h(msg || '') + '</p><div class="actions"><button class="btn" type="submit" id="bConnexion">Continuer</button></div></form>' +
+    (SECOURS ? '<details style="margin-top:14px"><summary>Connexion de secours (mot de passe partagé)</summary><form id="fSecours" style="margin-top:8px"><label for="mdpS">Mot de passe administrateur</label><input type="password" id="mdpS" autocomplete="off" style="width:100%"><p class="erreur" id="eSecours" role="alert"></p><div class="actions"><button class="btn second" type="submit">Se connecter en secours</button></div></form></details>' : '') +
+    '</div>';
+  var etape = 1, err = document.getElementById('eConnexion'), bouton = document.getElementById('bConnexion');
+  function entrer(d) { JETON = d.jeton; sessionStorage.setItem('carnet_jeton', JETON); document.getElementById('menu').hidden = false; charger(); }
+  document.getElementById('ident').focus();
   document.getElementById('fConnexion').onsubmit = function (ev) {
+    ev.preventDefault(); err.textContent = ''; bouton.disabled = true;
+    var corps = { identifiant: document.getElementById('ident').value.trim(), mdp: document.getElementById('mdp').value };
+    if (etape === 2) corps.code = document.getElementById('code').value.trim();
+    api('connexion_admin', corps).then(function (d) {
+      bouton.disabled = false;
+      if (d.code_demande) {
+        etape = 2; document.getElementById('etape1').hidden = true; document.getElementById('etape2').hidden = false;
+        bouton.textContent = 'Se connecter'; document.getElementById('code').focus(); return;
+      }
+      entrer(d);
+    }).catch(function (e) { bouton.disabled = false; err.textContent = e.message; if (etape === 2) { var c = document.getElementById('code'); c.value = ''; c.focus(); } });
+  };
+  if (SECOURS) document.getElementById('fSecours').onsubmit = function (ev) {
     ev.preventDefault();
-    api('connexion', { mdp: document.getElementById('mdp').value }).then(function (d) {
-      JETON = d.jeton; sessionStorage.setItem('carnet_jeton', JETON);
-      document.getElementById('menu').hidden = false; charger();
-    }).catch(function (err) { document.getElementById('eConnexion').textContent = err.message; });
+    api('connexion', { mdp: document.getElementById('mdpS').value }).then(entrer)
+      .catch(function (e) { document.getElementById('eSecours').textContent = e.message; });
   };
 }
 document.getElementById('deconnexion').onclick = function () { JETON = ''; sessionStorage.removeItem('carnet_jeton'); ecranConnexion(); };
