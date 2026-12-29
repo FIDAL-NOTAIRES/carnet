@@ -1,6 +1,6 @@
 {
   "functions": {
-    "api/carnet.js": { "maxDuration": 60 }
+    "api/carnet.js": { "maxDuration": 60, "includeFiles": "node_modules/xlsx/dist/xlsx.full.min.js" }
   },
   "crons": [
     { "path": "/api/carnet?action=ronde", "schedule": "0 22 * * 0" }
