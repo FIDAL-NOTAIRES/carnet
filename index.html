@@ -1050,7 +1050,7 @@ function corpsCourrielCompte(r) {
     // 15/12/2026 (JFD) — mode d'emploi pour installer FIDAL Test comme une application sur le téléphone (repris du SMS du 14/12),
     // dans un ENCADRÉ bien visible (JFD, 11 h 59) : tableau à fond clair et liseré turquoise, lisible dans Outlook
     '<table border="0" cellspacing="0" cellpadding="0" width="100%" style="width:100%;max-width:640px;border-collapse:collapse;margin:4pt 0 14pt"><tr>' +
-      '<td bgcolor="#E8F3F4" style="background:#E8F3F4;border:2px solid #33838B;border-left:8px solid #33838B;padding:12pt 14pt;font-family:\'Segoe UI\',sans-serif;font-size:10.5pt;color:#0F2238">' +
+      '<td bgcolor="#E8F3F4" style="background:#E8F3F4;border:2px solid #33838B;border-left:8px solid #33838B;padding:12pt 14pt;font-family:\'Segoe UI\',sans-serif;font-size:10.5pt;color:#000000">' +
         '<p style="margin:0 0 8pt;font-size:13pt;font-weight:bold;color:#0F2238">📱 Installer FIDAL Test sur votre téléphone</p>' +
         '<p style="margin:0 0 8pt">FIDAL Test s’installe comme une application, avec son icône sur l’écran d’accueil. Il suffit de quelques secondes :</p>' +
         '<p style="margin:0 0 6pt"><b>1.</b> Ouvrez le lien ci-dessus <b>sur votre téléphone</b> : sur iPhone dans <b>Safari</b>, sur Android dans <b>Chrome</b>.</p>' +
@@ -1062,7 +1062,7 @@ function corpsCourrielCompte(r) {
       '</td></tr></table>' +
     P('Les outils à l’essai qui vous sont ouverts apparaissent sur la page d’accueil de FIDAL Test, avec une tuile « Découvrir » pour les prendre en main et une tuile « Retour de test » pour nous donner votre avis.') +
     P('Votre bien dévoué,') + (moi ? signatureHTML(moi, false) : '');
-  return '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="font-family:\'Segoe UI\',sans-serif;font-size:10pt;color:#0F2238">' + corps + '</body></html>';
+  return '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="font-family:\'Segoe UI\',sans-serif;font-size:10pt;color:#000000">' + corps + '</body></html>';
 }
 /* 15/12/2026 (JFD : « les logos de la signature n'apparaissent plus » dans le courriel ouvert) — les deux logos sont
    désormais JOINTS AU COURRIEL (images intégrées, cid:) au lieu d'être appelés sur internet, qu'Outlook bloque.
