@@ -20,6 +20,7 @@
 //   CARNET_SECRET           secret de signature des sessions (valeur aléatoire longue, posée le 28/12/2026) ; à défaut, dérivé du mot de passe
 //   CARNET_SECOURS_MDP      (facultatif) « 1 » rouvre, EN SECOURS, la connexion de l'administration par le mot de passe partagé CARNET_MDP
 //                           (fermée par défaut depuis le 28/12/2026 : l'administration s'ouvre par la connexion personnelle + code du téléphone)
+//   (29/12/2026 : vraie déconnexion — table carnet_revocation créée par la fonction ; bibliothèque Excel servie par GET ?action=xlsx)
 //   CARNET_ORIGINES         (facultatif) origines supplémentaires autorisées à connecter les personnes, séparées par des virgules
 // ============================================================
 
@@ -101,6 +102,34 @@ async function gardeReserver(sql, cle) {
 }
 async function gardeEchec(sql, cle) { await sql`UPDATE carnet_garde SET echecs = 0, bloque_jusqua = ${finBlocage()}::timestamptz WHERE cle = ${cle} AND echecs >= ${ESSAIS_MAX}`; }
 async function gardeRaz(sql, cle) { await sql`UPDATE carnet_garde SET echecs = 0, bloque_jusqua = NULL WHERE cle = ${cle}`; }
+// 29/12/2026 (JFD, vocal : « tu fais une complète ») — VRAIE DÉCONNEXION : la connexion que l'on quitte est ANNULÉE CÔTÉ SERVEUR.
+// Jusqu'ici « Se déconnecter » effaçait seulement la connexion du poste : une copie restait valable jusqu'à son terme.
+// L'empreinte de la connexion quittée est rangée dans carnet_revocation jusqu'à son terme (table créée par la fonction) ; toute
+// vérification d'une connexion (personne ou administration) regarde d'abord cette table. Pas de délai de retour (arbitrage du 29/12) :
+// la personne se reconnecte avec son mot de passe ; son poste reste reconnu (sept jours) pour le code du téléphone.
+let revocPrete = false;
+const cleRevoc = (jeton) => "j:" + sha256("revocation:" + String(jeton)).toString("base64url");
+async function preparerRevoc(sql) {
+  if (revocPrete) return;
+  await sql`CREATE TABLE IF NOT EXISTS carnet_revocation (cle TEXT PRIMARY KEY, expire TIMESTAMPTZ NOT NULL, le TIMESTAMPTZ NOT NULL DEFAULT NOW())`;
+  revocPrete = true;
+}
+async function revoquer(sql, jeton, expMs) {
+  await preparerRevoc(sql);
+  await sql`DELETE FROM carnet_revocation WHERE expire < NOW()`;
+  const terme = new Date(Number.isFinite(expMs) && expMs > Date.now() ? expMs : Date.now() + 60000).toISOString();
+  await sql`INSERT INTO carnet_revocation (cle, expire) VALUES (${cleRevoc(jeton)}, ${terme}::timestamptz) ON CONFLICT (cle) DO NOTHING`;
+}
+async function estRevoque(sql, jeton) {
+  await preparerRevoc(sql);
+  return (await sql`SELECT 1 FROM carnet_revocation WHERE cle = ${cleRevoc(jeton)} LIMIT 1`).length > 0;
+}
+// connexion d'une personne : signature et terme (lireJetonPersonne), puis « n'a pas été quittée »
+async function jetonPersonne(sql, jeton) {
+  const j = lireJetonPersonne(jeton);
+  if (!j || (await estRevoque(sql, jeton))) return null;
+  return j;
+}
 // 15/12/2026 (JFD : « on fait tout » sur PARTAGE) : PARTAGE AMIABLE se connecte par CARNET ; son adresse est inscrite ici,
 // en dur, pour ne pas avoir à recoller la valeur entière de la variable secrète CARNET_ORIGINES
 // 27/12/2026 (JFD) : DUMETZ, appli personnelle de JFD, se connecte par CARNET ; l'appli vérifie elle-même, côté serveur, que c'est lui
@@ -454,7 +483,7 @@ async function reglageTest(sql, cle, defaut) {
   return r.length ? { valeur: r[0].valeur, le: new Date(r[0].le).toISOString() } : { valeur: defaut, le: null };
 }
 async function testeur(sql, c) {
-  const j = lireJetonPersonne(c.jeton);
+  const j = await jetonPersonne(sql, c.jeton);
   if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
   const r = await sql`SELECT c.provisoire, c.mdp_le, p.prenom, p.nom, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
   if (!r.length || !r[0].actif || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
@@ -560,7 +589,7 @@ async function lectureClaude(sql) {
   return { jours, dernier, periode: rows.length ? rows[rows.length - 1].periode : null, membres };
 }
 async function personneConnectee(sql, c) {
-  const j = lireJetonPersonne(c.jeton);
+  const j = await jetonPersonne(sql, c.jeton);
   if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
   const r = await sql`SELECT c.mdp_le, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
   if (!r.length || !r[0].actif || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
@@ -927,7 +956,7 @@ const actionsPersonnes = {
 
   // remplacement du mot de passe par la personne elle-même (obligatoire tant qu'il est provisoire)
   async p_changer(sql, c) {
-    const j = lireJetonPersonne(c.jeton);
+    const j = await jetonPersonne(sql, c.jeton);
     if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     const ancien = String(c.ancien || ""), nouveau = String(c.nouveau || "");
     const r = await sql`SELECT c.*, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
@@ -949,9 +978,15 @@ const actionsPersonnes = {
     return { ok: true, jeton: n.jeton, expire: n.expire, provisoire: false, contact: await contactAdmin(sql), acces: await accesDe(sql, j.id), actes_taxes: await actesTaxesDe(sql, j.id) };
   },
 
+  // 29/12/2026 — vraie déconnexion d'une personne : la connexion présentée est annulée jusqu'à son terme (sans effet si elle est déjà expirée)
+  async p_deconnexion(sql, c) {
+    const jeton = String(c.jeton || "");
+    if (lireJetonPersonne(jeton)) await revoquer(sql, jeton, Number(jeton.split(".")[2]));
+    return { ok: true };
+  },
   // droits de la personne connectée : appelé par la page d'accueil et par chaque outil à son ouverture
   async p_moi(sql, c) {
-    const j = lireJetonPersonne(c.jeton);
+    const j = await jetonPersonne(sql, c.jeton);
     if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     await preparerDouble(sql);
     const r = await sql`SELECT c.provisoire, c.mdp_le, c.totp_actif, p.prenom, p.nom, p.actif FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
@@ -980,7 +1015,7 @@ const actionsPersonnes = {
 
   // 08/12/2026 — l'administrateur général accorde ou refuse un accès d'urgence ; lot 10 : accordé jusqu'à minuit (heure de Paris)
   async p_urgence_decider(sql, c) {
-    const j = lireJetonPersonne(c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+    const j = await jetonPersonne(sql, c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     if (!(await estAdminGeneral(sql, j.id))) throw new Refus(403, "Réservé à l'administrateur général.");
     const id = Math.floor(Number(c.id) || 0), oui = c.decision === "accorder";
     if (!id || !["accorder", "refuser"].includes(c.decision)) throw new Refus(400, "Décision illisible.");
@@ -1000,7 +1035,7 @@ const actionsPersonnes = {
   // de passe (champ « mdp », essais comptés). Voir exigerRecent.
   async p_double_init(sql, c) {
     await preparerDouble(sql);
-    const j = lireJetonPersonne(c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+    const j = await jetonPersonne(sql, c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     const r = await sql`SELECT c.identifiant, c.totp_actif, c.provisoire, c.mdp_le, c.sel, c.empreinte, p.prenom, p.nom FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
     if (!r.length || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     if (r[0].provisoire) throw new Refus(400, "Choisissez d'abord votre mot de passe.");
@@ -1013,7 +1048,7 @@ const actionsPersonnes = {
   },
   async p_double_valider(sql, c) {
     await preparerDouble(sql);
-    const j = lireJetonPersonne(c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
+    const j = await jetonPersonne(sql, c.jeton); if (!j) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     const r = await sql`SELECT c.*, p.prenom, p.nom FROM carnet_compte c JOIN carnet_personne p ON p.id = c.personne_id WHERE c.personne_id = ${j.id}`;
     if (!r.length || j.emis < new Date(r[0].mdp_le).getTime() - 2000) throw new Refus(401, "Connexion expirée, reconnectez-vous.");
     const k = r[0]; if (k.totp_actif) throw new Refus(400, "La double authentification est déjà active sur votre compte.");
@@ -1395,6 +1430,15 @@ const actions = {
   },
 };
 
+// bibliothèque Excel servie à l'écran d'administration (lue une fois par démarrage de la fonction)
+let bibliothequeExcel = null;
+function lireBibliothequeExcel() {
+  const fs = require("fs"), path = require("path");
+  const pistes = [path.join(path.dirname(require.resolve("xlsx")), "dist", "xlsx.full.min.js"), path.join(process.cwd(), "node_modules", "xlsx", "dist", "xlsx.full.min.js")];
+  for (const f of pistes) { try { return fs.readFileSync(f); } catch { /* piste suivante */ } }
+  throw new Error("xlsx.full.min.js absent du déploiement");
+}
+
 // ---------- point d'entrée ----------
 module.exports = async (req, res) => {
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -1419,6 +1463,16 @@ module.exports = async (req, res) => {
 
   // ----- lecture par un autre outil (serveur à serveur) -----
   const q = req.query || {};
+  // 29/12/2026 (revue de sécurité, constat 7 ; JFD « OK ») — la bibliothèque Excel de l'écran d'administration n'est plus chargée
+  // d'un site extérieur : CARNET la sert lui-même, depuis le paquet installé avec le projet (version fixée dans package.json).
+  if (req.method === "GET" && q.action === "xlsx") {
+    try {
+      if (!bibliothequeExcel) bibliothequeExcel = lireBibliothequeExcel();
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Cache-Control", "public, max-age=604800");
+      res.statusCode = 200; return res.end(bibliothequeExcel);
+    } catch (e) { console.error("[carnet] bibliothèque Excel", e); return fin(500, { erreur: "Bibliothèque Excel introuvable." }); }
+  }
   if (req.method === "GET" && q.action === "lecture") {
     if (manque.length || !cleOk) return fin(503, { erreur: "CARNET n'est pas configuré." });
     const cle = String(req.headers["x-carnet-cle"] || "");
@@ -1529,7 +1583,14 @@ module.exports = async (req, res) => {
   }
 
   const auth = String(req.headers["authorization"] || "");
-  if (!jetonValide(auth.startsWith("Bearer ") ? auth.slice(7) : "")) return fin(401, { erreur: "Session expirée, reconnectez-vous." });
+  const jetonAdmin = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (!jetonValide(jetonAdmin)) return fin(401, { erreur: "Session expirée, reconnectez-vous." });
+  // 29/12/2026 — vraie déconnexion de l'administration : une session quittée est refusée, même avant son terme
+  try {
+    const sqlA = neon(process.env.DATABASE_URL);
+    if (await estRevoque(sqlA, jetonAdmin)) return fin(401, { erreur: "Session expirée, reconnectez-vous." });
+    if (action === "deconnexion") { await revoquer(sqlA, jetonAdmin, Number(jetonAdmin.split(".")[0])); return fin(200, { ok: true }); }
+  } catch (e) { console.error("[carnet] révocation", e); return fin(500, { erreur: "Erreur serveur" }); }
   const fn = actions[action];
   if (!fn) return fin(400, { erreur: "Action inconnue : " + action });
   try {
