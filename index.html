@@ -10,7 +10,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>CARNET · FIDAL Notaires</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<!-- 29/12/2026 : bibliothèque Excel servie par CARNET lui-même (plus de site extérieur) -->
+<script src="/api/carnet?action=xlsx&amp;v=0.20.3"></script>
 <style>
 :root{--nuit:#0F2238;--canard:#33838B;--orange:#FF982D;--carmin:#A01040;--fond:#F5F6F8;--trait:#DDE1E7;--texte:#1B2430;--doux:#5E6875}
 *{box-sizing:border-box}
@@ -268,7 +269,11 @@ function ecranConnexion(msg) {
       .catch(function (e) { document.getElementById('eSecours').textContent = e.message; });
   };
 }
-document.getElementById('deconnexion').onclick = function () { JETON = ''; sessionStorage.removeItem('carnet_jeton'); ecranConnexion(); };
+// 29/12/2026 : vraie déconnexion — la session est d'abord annulée sur le serveur, puis effacée du poste
+document.getElementById('deconnexion').onclick = function () {
+  var ancien = JETON; JETON = ''; sessionStorage.removeItem('carnet_jeton'); ecranConnexion();
+  if (ancien) fetch('/api/carnet', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ancien }, body: JSON.stringify({ action: 'deconnexion' }) }).catch(function () {});
+};
 document.getElementById('menu').addEventListener('click', function (e) {
   var b = e.target.closest('[data-vue]'); if (!b) return;
   VUE = b.getAttribute('data-vue');
@@ -523,6 +528,7 @@ function lireFichier(fichier, type) {
   var r = new FileReader();
   r.onload = function () {
     try {
+      if (typeof XLSX === 'undefined') throw new Error('La bibliothèque Excel n’est pas chargée : rechargez la page.');
       var wb = XLSX.read(new Uint8Array(r.result), { type: 'array' });
       var personnes = [], sites = {};
       wb.SheetNames.forEach(function (nomFeuille) {
@@ -836,6 +842,7 @@ function exporterExcel(liste) {
   var lignes = [['Site', 'Civilité', 'Prénom', 'Nom', 'Initiales', 'Fonction', 'Courriel', 'Téléphone', 'Portable']].concat(lignesExport(liste).map(function (p) {
     return [p.site ? casseTitre(p.site.nom) : '', p.civilite, p.prenom, p.nom, p.initiales, [qualite(p), p.ligne2].filter(Boolean).join(' — '), p.courriel, telSignature(p), formatTel(p.portable)];
   }));
+  if (typeof XLSX === 'undefined') { alert('La bibliothèque Excel n’est pas chargée : rechargez la page.'); return; }
   var ws = XLSX.utils.aoa_to_sheet(lignes);
   ws['!cols'] = [14, 10, 16, 20, 9, 30, 34, 16, 16].map(function (w) { return { wch: w }; });
   var wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Annuaire');
